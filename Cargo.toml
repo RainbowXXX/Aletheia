@@ -1,0 +1,12 @@
+[package]
+name = "aletheia"
+version = "0.1.0"
+edition = "2024"
+description = "Aletheia — An Observational Dependent Type Theory proof language with SProp, structural observational equality, and native quotient types."
+license = "MIT"
+
+[dependencies]
+
+[[bin]]
+name = "aletheia"
+path = "src/main.rs"

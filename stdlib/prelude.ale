@@ -1,0 +1,125 @@
+/-
+  Aletheia Standard Prelude (`stdlib/prelude.ale`)
+  Core types, strict propositional logic, observational equality helpers,
+  Peano arithmetic, and isolated classical axioms.
+-/
+
+-- ==================== Strict Propositional Inductives (`SProp`) ====================
+
+/-- Strict disjunction in `SProp` (eliminates into `SProp`, never into `Type`). -/
+inductive OrS (P Q : SProp) : SProp where
+  | inl (h : P)
+  | inr (h : Q)
+
+/-- Strict existential quantification `∃_s x : A, P x` in `SProp`. -/
+inductive ExistsS.{u} (A : Type u) (P : A → SProp) : SProp where
+  | intro (w : A) (h : P w)
+
+/-- Propositional truncation / non-emptiness `∥A∥` in `SProp`. -/
+inductive NonemptyS.{u} (A : Type u) : SProp where
+  | intro (val : A)
+
+-- ==================== Core Computational Inductives (`Type`) ====================
+
+inductive Unit : Type where
+  | mk
+
+inductive Bool : Type where
+  | false
+  | true
+
+inductive Nat : Type where
+  | zero
+  | succ (n : Nat)
+
+inductive List.{u} (A : Type u) : Type u where
+  | nil
+  | cons (head : A) (tail : List.{u} A)
+
+-- ==================== Observational Equality Helpers ====================
+
+theorem sym.{u} {A : Type u} {x y : A} (h : x ~[A] y) : y ~[A] x :=
+  subst_s (fun (z : A) => z ~[A] x) h refl
+
+theorem trans.{u} {A : Type u} {x y z : A} (h1 : x ~[A] y) (h2 : y ~[A] z) : x ~[A] z :=
+  subst_s (fun (w : A) => x ~[A] w) h2 h1
+
+theorem cong.{u, v} {A : Type u} {B : Type v} (f : A → B) {x y : A} (h : x ~[A] y) : f x ~[B] f y :=
+  subst_s (fun (z : A) => f x ~[B] f z) h refl
+
+-- ==================== Peano Arithmetic (Verified via `IndRec`) ====================
+
+def Nat.add (a b : Nat) : Nat :=
+  match a with
+  | 0 => b
+  | Nat.succ k => Nat.succ (Nat.add k b)
+
+def Nat.mul (a b : Nat) : Nat :=
+  match a with
+  | 0 => 0
+  | Nat.succ k => Nat.add b (Nat.mul k b)
+
+theorem Nat.zero_add (n : Nat) : Nat.add 0 n ~ n :=
+  refl
+
+theorem Nat.add_zero (n : Nat) : Nat.add n 0 ~ n := by
+  induction n
+  refl
+  exact cong Nat.succ ih
+
+theorem Nat.add_succ (a b : Nat) : Nat.add a (Nat.succ b) ~ Nat.succ (Nat.add a b) := by
+  induction a
+  refl
+  exact cong Nat.succ ih
+
+theorem Nat.add_assoc (a b c : Nat) : Nat.add (Nat.add a b) c ~ Nat.add a (Nat.add b c) := by
+  induction a
+  refl
+  exact cong Nat.succ ih
+
+theorem Nat.add_comm (a b : Nat) : Nat.add a b ~ Nat.add b a := by
+  induction a
+  exact sym (Nat.add_zero b)
+  exact trans (cong Nat.succ ih) (sym (Nat.add_succ b n))
+
+/-- Injectivity of `Nat.succ` is **definitional** in OTT (`S a ~ S b ≡ a ~ b`)! -/
+theorem Nat.succ_inj {a b : Nat} (h : Nat.succ a ~ Nat.succ b) : a ~ b :=
+  h
+
+/-- `0 ≠ 1` is **definitional** in OTT (`0 ~ 1 ≡ ⊥_s`)! -/
+theorem Nat.zero_ne_succ (n : Nat) : ¬(0 ~ Nat.succ n) :=
+  fun h => h
+
+theorem Nat.add_left_cancel (k a b : Nat) : Nat.add k a ~ Nat.add k b → a ~ b := by
+  induction k
+  intro h
+  exact h
+  intro h
+  exact ih (Nat.succ_inj h)
+
+-- ==================== Algebraic Operator Typeclasses ====================
+
+class Add (A : Type) where
+  add : A → A → A
+
+class Mul (A : Type) where
+  mul : A → A → A
+
+instance AddNat : Add Nat where
+  add := Nat.add
+
+instance MulNat : Mul Nat where
+  mul := Nat.mul
+
+-- ==================== Isolated Classical Logic ====================
+
+/-- Excluded middle lives purely in `SProp`: never breaks computational canonicity! -/
+axiom em (P : SProp) : P ∨ ¬P
+
+/-- Choice axiom is explicitly marked `noncomputable`: kernel taints computational dependents! -/
+noncomputable axiom Classical.choice.{u} {A : Type u} (h : NonemptyS.{u} A) : A
+
+theorem NonemptyS.of_exists.{u} {A : Type u} {P : A → SProp}
+    (h : ExistsS.{u} A P) : NonemptyS.{u} A :=
+  match h with
+  | ExistsS.intro w _ => NonemptyS.intro.{u} w

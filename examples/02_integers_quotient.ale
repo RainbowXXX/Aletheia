@@ -1,0 +1,74 @@
+import prelude
+
+/-
+  Example 02: Native Quotient Construction of Integers `Z = (Nat × Nat) / IntRel`
+  Demonstrates:
+  - First-class `quotient` declaration verified by the kernel
+  - Two-argument quotient `lift` with ZERO Setoid boilerplate
+  - OTT definitional quotient equality `⟦p⟧ ~ ⟦q⟧ ≡ IntRel p q`
+  - Proof-producing `omega` solver generating kernel-verified proofs
+  - Live computational evaluation (`#eval`) of quotient arithmetic!
+-/
+
+-- Equivalence relation on pairs `(a, b)` representing `a - b`:
+-- `(a, b) ≈ (c, d)` iff `a + d = c + b`
+def IntRel (p q : Nat × Nat) : SProp :=
+  (p.1 + q.2) ~ (q.1 + p.2)
+
+-- Native Quotient Type `Int`!
+quotient Int := (Nat × Nat) / IntRel by {
+  split;
+  intro p; refl;
+  split;
+  intro p q h; sym; exact h;
+  intro p q r h1 h2; omega
+}
+
+-- Helper constructors for integers
+def Int.ofNat (n : Nat) : Int :=
+  ⟦(n, 0)⟧
+
+def Int.neg : Int → Int :=
+  lift (fun (p : Nat × Nat) => (⟦(p.2, p.1)⟧ : Int)) by {
+    intro p q h;
+    omega
+  }
+
+-- Two-argument lifted integer addition!
+def Int.add : Int → Int → Int :=
+  lift (fun (p q : Nat × Nat) => (⟦(p.1 + q.1, p.2 + q.2)⟧ : Int)) by {
+    intro p p' hp q q' hq;
+    omega
+  }
+
+-- Register `+` for `Int` via the `Add` typeclass!
+instance AddInt : Add Int where
+  add := Int.add
+
+-- Prove integer addition is commutative via Quotient induction + OTT + `omega`!
+theorem Int.add_comm (x y : Int) : x + y ~ y + x := by
+  induction x
+  induction y
+  omega
+
+-- Prove `0` is a right identity for `Int`
+theorem Int.add_zero (x : Int) : x + Int.ofNat 0 ~ x := by
+  induction x
+  omega
+
+-- Prove `x + (-x) ~ 0`!
+theorem Int.add_neg (x : Int) : x + Int.neg x ~ Int.ofNat 0 := by
+  induction x
+  omega
+
+-- Prove associativity of integer addition!
+theorem Int.add_assoc (x y z : Int) : (x + y) + z ~ x + (y + z) := by
+  induction x
+  induction y
+  induction z
+  omega
+
+-- Computational evaluation on quotient values:
+-- `(3 - 1) + (2 - 5) = 2 + (-3) = -1`, represented as `⟦⟨5, 6⟩⟧`!
+#eval Int.add ⟦(3, 1)⟧ ⟦(2, 5)⟧
+#check Int.add_comm

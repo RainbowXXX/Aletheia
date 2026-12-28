@@ -1,0 +1,54 @@
+import prelude
+
+/-
+  Example 04: Typeclasses, Structures, and `calc` Equational Proofs
+  Demonstrates:
+  - `structure` with automatic field projections (`p.x`, `p.y`)
+  - `class Monoid` with proof-irrelevant laws stored directly in `SProp`
+  - Automatic `[Monoid A]` instance resolution in polymorphic definitions & theorems
+  - Readable `calc` equational reasoning blocks verified by the kernel
+-/
+
+structure PairNat : Type where
+  fst : Nat
+  snd : Nat
+
+def swapPair (p : PairNat) : PairNat :=
+  PairNat.mk p.snd p.fst
+
+theorem swap_involutive (p : PairNat) : swapPair (swapPair p) ~ p := by
+  induction p
+  refl
+
+#eval swapPair (PairNat.mk 3 7)
+
+-- Typeclass `Monoid` bundling operations with `SProp` laws!
+class Monoid (A : Type) where
+  empty : A
+  op : A → A → A
+  left_id : ∀ (x : A), op empty x ~ x
+  right_id : ∀ (x : A), op x empty ~ x
+  assoc : ∀ (x y z : A), op (op x y) z ~ op x (op y z)
+
+-- Register additive `Nat` as a `Monoid`
+instance MonoidNatAdd : Monoid Nat where
+  empty := 0
+  op := Nat.add
+  left_id := Nat.zero_add
+  right_id := Nat.add_zero
+  assoc := Nat.add_assoc
+
+-- Polymorphic function using `[Monoid A]` instance resolution
+def double {A : Type} [Monoid A] (x : A) : A :=
+  Monoid.op x x
+
+#eval double 21
+
+-- Polymorphic `calc` proof over ANY `Monoid A`!
+theorem monoid_empty_triple {A : Type} [m : Monoid A] (x : A) :
+    Monoid.op (Monoid.op Monoid.empty x) Monoid.empty ~ x :=
+  calc Monoid.op (Monoid.op Monoid.empty x) Monoid.empty
+     ~ Monoid.op x Monoid.empty by exact cong (fun (z : A) => Monoid.op z Monoid.empty) (Monoid.left_id x)
+     ~ x by exact Monoid.right_id x
+
+#check monoid_empty_triple

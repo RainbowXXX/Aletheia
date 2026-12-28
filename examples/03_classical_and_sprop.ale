@@ -1,0 +1,39 @@
+import prelude
+
+/-
+  Example 03: Isolated Classical Logic & `SProp` Soundness
+  Demonstrates:
+  - Double negation elimination, Peirce's Law, and De Morgan's Law via `em` in `SProp`
+  - `SProp` classical proofs never pollute computational definitions
+  - `Classical.choice` requires explicit `noncomputable` marking (enforced by kernel!)
+-/
+
+-- 1. Double Negation Elimination using `em` inside `SProp`
+theorem not_not_elim (P : SProp) (h : ¬¬P) : P := by
+  em P
+  exact hl
+  exfalso
+  exact h hr
+
+-- 2. Peirce's Law in `SProp`
+theorem peirce (P Q : SProp) (h : (P → Q) → P) : P := by
+  em P
+  exact hl
+  exact h (fun hp => exfalso Q (hr hp))
+
+-- 3. Contrapositive (classical direction)
+theorem contrapositive (P Q : SProp) (h : ¬Q → ¬P) : P → Q := by
+  intro hp
+  em Q
+  exact hl
+  exfalso
+  exact h hr hp
+
+-- 4. Classical witness extraction from `ExistsS`:
+--    Kernel REQUIRES `noncomputable` because it transitively invokes `Classical.choice`!
+noncomputable def choose_witness.{u} {A : Type u} {P : A → SProp}
+    (h : ExistsS.{u} A P) : A :=
+  Classical.choice.{u} (NonemptyS.of_exists.{u} h)
+
+#print not_not_elim
+#print choose_witness

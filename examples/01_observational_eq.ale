@@ -1,0 +1,48 @@
+import prelude
+
+/-
+  Example 01: Observational Equality (`~`) in Aletheia
+  Demonstrates:
+  - Definitional function extensionality (`funext`) with ZERO axioms
+  - Definitional propositional extensionality (`propext`) with ZERO axioms
+  - Definitional constructor disjointness (`0 ≠ 1`) & injectivity
+  - Definitional `SProp` proof irrelevance (UIP holds trivially!)
+  - Type-directed `cast` computing on concrete types without inspecting proofs
+-/
+
+-- 1. Function extensionality is DEFINITIONAL (zero axioms!)
+--    `(fun n => n + 0) ~ (fun n => n)` reduces directly to `∀ n : Nat, n + 0 ~ n`!
+theorem funext_add_zero : (fun (n : Nat) => n + 0) ~ (fun (n : Nat) => n) :=
+  fun n => Nat.add_zero n
+
+-- And applying a function equality `h : f ~ g` to an argument `x` works DIRECTLY!
+theorem funext_apply {f g : Nat → Nat} (h : f ~ g) (x : Nat) : f x ~ g x :=
+  h x
+
+-- 2. Propositional extensionality is DEFINITIONAL (zero axioms!)
+--    `(P ∧ Q) ~[SProp] (Q ∧ P)` reduces directly to `((P ∧ Q) → (Q ∧ P)) ∧ ((Q ∧ P) → (P ∧ Q))`!
+theorem propext_and_comm (P Q : SProp) : (P ∧ Q) ~[SProp] (Q ∧ P) :=
+  ⟨fun h => ⟨h.2, h.1⟩, fun h => ⟨h.2, h.1⟩⟩
+
+-- 3. Definitional proof irrelevance (every two proofs of `P : SProp` are `refl`-equal!)
+theorem proof_irrel (P : SProp) (p q : P) : p ~[P] q :=
+  refl
+
+-- 4. UIP (Uniqueness of Identity Proofs) holds definitionally!
+theorem uip {A : Type} {x y : A} (e1 e2 : x ~[A] y) : e1 ~[x ~[A] y] e2 :=
+  refl
+
+-- 5. Constructor disjointness (`0 ~ 1` reduces to `⊥_s`)
+theorem zero_ne_one : ¬(0 ~ 1) :=
+  fun h => h
+
+-- 6. Type-directed `cast` computes directly on `Nat` and `Nat → Nat`!
+def cast_nat_demo : Nat :=
+  cast Nat Nat refl 42
+
+#eval cast_nat_demo
+
+def cast_fn_demo : Nat → Nat :=
+  cast (Nat → Nat) (Nat → Nat) refl (fun (n : Nat) => n + 1)
+
+#eval cast_fn_demo 41
