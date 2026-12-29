@@ -822,3 +822,77 @@ fn whitebox_malformed_vals_never_panic() {
         "Ind values with different parameter lengths must reduce to EmptyS"
     );
 }
+
+/// 14. Universe-polymorphic parameterless inductive `cast` level guard:
+///     In an open context with `h : PUnit.{0} ~[Type 1] PUnit.{1}`, casting `PUnit.star.{0}`
+///     MUST stay neutral (`Neutral::Cast`), NEVER reducing to `PUnit.star.{0}` (which has the wrong
+///     universe level and would break Subject Reduction), while same-level cast reduces to identity!
+#[test]
+fn whitebox_cast_poly_parameterless_inductive_level_guard() {
+    let mut env = env_with_nat_and_bool();
+    let punit = InductiveDecl {
+        name: "PUnit".to_string(),
+        univ_params: vec!["u".to_string()],
+        params: vec![],
+        sort: Sort::Type(Level::param("u")),
+        ctors: vec![CtorDecl {
+            name: "PUnit.star".to_string(),
+            fields: vec![],
+        }],
+    };
+    kernel::add_inductive(&mut env, punit).expect("PUnit.{u} should register");
+
+    let punit0 = Term::cnst("PUnit", vec![Level::zero()]);
+    let punit1 = Term::cnst("PUnit", vec![Level::one()]);
+    let star0 = Term::cnst("PUnit.star", vec![Level::zero()]);
+
+    // Open context with `h : PUnit.{0} ~[Type 1] PUnit.{1}` (which evaluates to `EmptyS`)
+    let eq_ty = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(Level::from_usize(2)),
+        ty: Term::sort(Sort::Type(Level::one())),
+        lhs: punit0.clone(),
+        rhs: punit1.clone(),
+    });
+    let eq_ty_v = nbe::eval(&env, &[], &eq_ty).unwrap();
+    assert!(matches!(eq_ty_v.as_ref(), Val::EmptyS));
+
+    let mut ctx = LocalCtx::new();
+    ctx.push("h".to_string(), eq_ty_v);
+
+    // Cross-level cast MUST stay stuck as `Neutral::Cast`, preserving Subject Reduction!
+    let cross_cast = Rc::new(Term::Cast {
+        level: Level::one(),
+        from: punit0.clone(),
+        to: punit1.clone(),
+        eq: Term::var(0),
+        val: star0.clone(),
+    });
+    let inferred = kernel::synth(&env, &mut ctx, &cross_cast)
+        .expect("cross-level cast under open EmptyS context is well-typed");
+    let punit1_v = nbe::eval(&env, &[], &punit1).unwrap();
+    assert!(nbe::conv_val(&env, ctx.lvl(), &ctx.types, &inferred, &punit1_v, false).unwrap());
+
+    let reduced = nbe::eval(&env, &ctx.vals, &cross_cast).unwrap();
+    assert!(
+        matches!(reduced.as_ref(), Val::Neutral(n) if matches!(n.as_ref(), Neutral::Cast { .. })),
+        "cross-level cast on PUnit.{{0}} -> PUnit.{{1}} MUST stay Neutral::Cast, got {reduced:?}"
+    );
+
+    // Same-level cast `PUnit.{0} -> PUnit.{0}` still computes to `PUnit.star.{0}`!
+    let same_cast = Rc::new(Term::Cast {
+        level: Level::zero(),
+        from: punit0.clone(),
+        to: punit0,
+        eq: Rc::new(Term::TtS),
+        val: star0,
+    });
+    let same_reduced = nbe::eval(&env, &[], &same_cast).unwrap();
+    assert!(
+        matches!(
+            same_reduced.as_ref(),
+            Val::Ctor { ind_name, ctor_idx: 0, levels, .. }
+            if ind_name == "PUnit" && levels == &[Level::zero()]
+        ),
+        "same-level cast on PUnit.{{0}} should reduce to PUnit.star.{{0}}"
+    );
+}

@@ -1977,19 +1977,19 @@ pub fn eval_cast_with_fuel(
         // Sorts cast as identity
         (Val::Sort(s1), Val::Sort(s2)) if s1 == s2 => Ok(val),
 
-        // Parameterless inductives (e.g. Nat, Bool, Unit) cast directly as identity!
+        // Parameterless inductives (e.g. Nat, Bool, Unit) cast directly as identity when universe levels match!
         (
             Val::Ind {
                 name: n1,
+                levels: ls1,
                 params: p1,
-                ..
             },
             Val::Ind {
                 name: n2,
+                levels: ls2,
                 params: p2,
-                ..
             },
-        ) if n1 == n2 && p1.is_empty() && p2.is_empty() => Ok(val),
+        ) if n1 == n2 && ls1 == ls2 && p1.is_empty() && p2.is_empty() => Ok(val),
 
         // Parameterized inductives cast constructor-by-constructor when val is a constructor,
         // deriving genuine `SubstS` congruence proofs for every field type from `eq : Ind p1 ~ Ind p2`!
