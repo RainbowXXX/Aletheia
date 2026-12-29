@@ -17,6 +17,7 @@ open Aletheia.Proofs
 
 -- ==================== 1. Statement-Fidelity Signature Pins ====================
 
+-- Module 1: LevelSoundness
 example : ∀ a b : Level, a.leq b = true ↔ ∀ σ, a.eval σ ≤ b.eval σ :=
   Aletheia.Proofs.Level.leq_iff_eval
 
@@ -36,6 +37,7 @@ example : ∀ {a b : Level} (env : List (String × Level)),
 example : ∀ a b : Level, a.canonicalDecompose = b.canonicalDecompose ↔ a.eqv b = true :=
   Aletheia.Proofs.Level.canonicalDecompose_eq_iff
 
+-- Module 2: SyntaxSoundness
 example : ∀ (indName : String) (expectedLevels : List Level) (nParams nPrevFields : Nat) (term : Term)
     (doms : List (String × USort × Term)),
     Check.verifyStrictPositivityAndShape indName expectedLevels nParams nPrevFields term = .ok (.recField doms) →
@@ -49,6 +51,7 @@ example : ∀ (indName : String) (expectedLevels : List Level) (nParams nPrevFie
         arg = Term.var (doms.length + nPrevFields + (nParams - 1 - j))) :=
   Aletheia.Proofs.verifyStrictPositivity_rec_sound
 
+-- Module 3: NbECheckSoundness
 example : ∀ (fuel : Nat) (genv : Env) (lvl : Level) {u v : String}, u ≠ v →
     NbE.evalObsEqType (fuel + 1) genv lvl (.sort (.type (.param u))) (.sort (.type (.param v))) =
     .ok (NbE.neutralTypeEq lvl (.sort (.type (.param u))) (.sort (.type (.param v)))) :=
@@ -81,11 +84,95 @@ example : ∀ (fuel : Nat) (genv : Env) (ctx : Check.LocalCtx)
       (.indRec indName levels (.type v) params motive branches scrut) = .error msg :=
   @Aletheia.Proofs.synth_indRec_sprop_elim_forbidden
 
+-- Module 4: InductiveSoundness (strict positivity + predicativity + append-only Env)
+example : ∀ {fuel : Nat} {genv env' : Env} {name : String} {ups : List String}
+    {params : List ParamDecl} {sort : USort}
+    {rawCtors : List (String × List (String × Term × USort))},
+    Check.checkInductive fuel genv name ups params sort rawCtors = .ok env' →
+    ups.Nodup ∧
+    (rawCtors.map Prod.fst).Nodup ∧
+    (∀ c ∈ rawCtors, c.1 ≠ name ∧ genv.get c.1 = none) ∧
+    (∀ cname rawFields, (cname, rawFields) ∈ rawCtors →
+      ∀ (j : Nat) (fname : String) (fty : Term) (fsort : USort),
+        rawFields[j]? = some (fname, fty, fsort) →
+        (∃ shape, Check.verifyStrictPositivityAndShape name (ups.map Level.param) params.length j fty = .ok shape) ∧
+        (∀ indU fU, sort = .type indU → fsort = .type fU → ∀ σ, fU.eval σ ≤ indU.eval σ)) :=
+  @Aletheia.Proofs.checkInductive_sound
+
+-- Module 5: FuelMono (fuel monotonicity & determinism of all 35 NbE/Check functions)
+example : ∀ {f1 f2 : Nat} {decls : List RawDecl} {r1 r2 : Env × Nat},
+    Check.checkDecls decls f1 = .ok r1 →
+    Check.checkDecls decls f2 = .ok r2 →
+    r1 = r2 :=
+  @Aletheia.Proofs.checkDecls_deterministic
+
+example : ∀ {f1 f2 : Nat} {genv : Env} {ctx : Check.LocalCtx} {t : Term} {v1 v2 : Val},
+    Check.synth f1 genv ctx t = .ok v1 →
+    Check.synth f2 genv ctx t = .ok v2 →
+    v1 = v2 :=
+  @Aletheia.Proofs.synth_deterministic
+
+-- Module 6: UniverseSubst
 example : ∀ (env : List (String × Level)) {Γ : List Term} {t A : Term},
     DeclHasType Γ t A →
     DeclHasType (Γ.map (Term.substLevels env)) (t.substLevels env) (A.substLevels env) :=
   @Aletheia.Proofs.declHasType_substLevels
 
+-- Module 7: Confluence (Church–Rosser + Cumulativity Disjointness & Injectivity)
+example : ∀ {t u1 u2 : Term},
+    ParRedStar t u1 → ParRedStar t u2 → ∃ w, ParRedStar u1 w ∧ ParRedStar u2 w :=
+  @Aletheia.Proofs.parRedStar_confluence
+
+example : ¬ DeclSub .unitS .emptyS :=
+  Aletheia.Proofs.declSub_unitS_neq_emptyS
+
+example : ∀ {s1 s2 : USort}, DeclSub (.sort s1) (.sort s2) → s1.leq s2 = true :=
+  @Aletheia.Proofs.declSub_sort_leq
+
+example : ∀ (u : Level), ¬ DeclSub (.sort .sprop) (.sort (.type u)) ∧ ¬ DeclSub (.sort (.type u)) (.sort .sprop) :=
+  Aletheia.Proofs.declSub_sprop_isolated
+
+-- Module 8: MetaTheory (Weakening, Substitution, Subject Reduction, Canonical Non-Confusion)
+example : ∀ {Γ : List Term} {t A : Term} (B : Term),
+    DeclHasType Γ t A → DeclHasType (B :: Γ) (t.shift 1 0) (A.shift 1 0) :=
+  @Aletheia.Proofs.declHasType_weaken
+
+example : ∀ {Γ : List Term} {B t A v : Term},
+    DeclHasType (B :: Γ) t A → DeclHasType Γ v B → DeclHasType Γ (t.subst 0 v) (A.subst 0 v) :=
+  @Aletheia.Proofs.declHasType_subst
+
+example : ∀ {Γ : List Term} {B t A v : Term},
+    FullHasType (B :: Γ) t A → FullHasType Γ v B → FullHasType Γ (t.subst 0 v) (A.subst 0 v) :=
+  @Aletheia.Proofs.fullHasType_subst
+
+example : ∀ {Γ : List Term} {n : String} {A t a T : Term},
+    FullHasType Γ (.app (.lam n A t) a) T → FullHasType Γ (t.subst 0 a) T :=
+  @Aletheia.Proofs.fullHasType_betaPi_sr
+
+example : ∀ {Γ : List Term} {a b sigTy T : Term},
+    FullHasType Γ (.fst (.pair a b sigTy)) T → FullHasType Γ a T :=
+  @Aletheia.Proofs.fullHasType_betaFst_sr
+
+example : ∀ {Γ : List Term} {a b sigTy T : Term},
+    FullHasType Γ (.snd (.pair a b sigTy)) T → FullHasType Γ b T :=
+  @Aletheia.Proofs.fullHasType_betaSnd_sr
+
+example : ∀ {Γ : List Term} {u1 u2 : Level} {A1 R1 E1 A2 R2 E2 : Term} {ms : USort} {m onMk resp x T : Term},
+    FullHasType Γ (.quotRec u1 A1 R1 E1 ms m onMk resp (.quotMk u2 A2 R2 E2 x)) T →
+    FullHasType Γ (.app onMk x) T :=
+  @Aletheia.Proofs.fullHasType_betaQuotRec_sr
+
+example : ∀ (Γ : List Term), ¬ FullHasType Γ .ttS .emptyS :=
+  Aletheia.Proofs.fullHasType_ttS_not_emptyS
+
+-- Module 9: CheckSoundness (Algorithmic Soundness of Executable Check.synth/check/checkType)
+example : ∀ {genv : Env} {Sub : Term → Term → Prop} (M : NbESemModel genv Sub)
+    {f : Nat} {ctx : Check.LocalCtx} {Γ : List Term} {t : Term} {tyV : Val},
+    CtxMatches M ctx Γ → Check.synth f genv ctx t = .ok tyV →
+    ∃ T, M.reify ctx.lvl tyV T ∧ SpecHasType genv Sub Γ t T :=
+  @Aletheia.Proofs.synth_algorithmic_sound
+
+-- Module 10: OTTConsistency (Tagged Dybjer–Setzer Tarski–OTT Model)
 example : ¬ Nonempty (OTTModel.SynPf [] .emptyS) :=
   OTTModel.ott_core_logical_consistency
 
@@ -105,7 +192,25 @@ example : ¬ Nonempty (OTTModel.SynPf [] .emptyS) :=
 #print axioms Aletheia.Proofs.checkDef_theorem_must_be_sprop
 #print axioms Aletheia.Proofs.checkDef_computable_no_noncomp_taint
 #print axioms Aletheia.Proofs.synth_indRec_sprop_elim_forbidden
+#print axioms Aletheia.Proofs.checkInductive_sound
+#print axioms Aletheia.Proofs.checkDecls_mono
+#print axioms Aletheia.Proofs.checkDecls_deterministic
+#print axioms Aletheia.Proofs.synth_deterministic
 #print axioms Aletheia.Proofs.declHasType_substLevels
+#print axioms Aletheia.Proofs.parRedStar_confluence
+#print axioms Aletheia.Proofs.declSub_unitS_neq_emptyS
+#print axioms Aletheia.Proofs.declSub_sort_leq
+#print axioms Aletheia.Proofs.declSub_pi_inj
+#print axioms Aletheia.Proofs.declSub_sigma_inj
+#print axioms Aletheia.Proofs.declHasType_weaken
+#print axioms Aletheia.Proofs.declHasType_subst
+#print axioms Aletheia.Proofs.fullHasType_subst
+#print axioms Aletheia.Proofs.fullHasType_betaPi_sr
+#print axioms Aletheia.Proofs.fullHasType_betaFst_sr
+#print axioms Aletheia.Proofs.fullHasType_betaSnd_sr
+#print axioms Aletheia.Proofs.fullHasType_betaQuotRec_sr
+#print axioms Aletheia.Proofs.fullHasType_ttS_not_emptyS
+#print axioms Aletheia.Proofs.synth_algorithmic_sound
 #print axioms Aletheia.Proofs.OTTModel.obsEq0_carrier_eq
 #print axioms Aletheia.Proofs.OTTModel.ott_quot_effective
 #print axioms Aletheia.Proofs.OTTModel.ott_core_logical_consistency

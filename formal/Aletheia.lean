@@ -6,5 +6,10 @@ import Aletheia.Check
 import Aletheia.Proofs.LevelSoundness
 import Aletheia.Proofs.SyntaxSoundness
 import Aletheia.Proofs.NbECheckSoundness
+import Aletheia.Proofs.InductiveSoundness
+import Aletheia.Proofs.FuelMono
 import Aletheia.Proofs.UniverseSubst
+import Aletheia.Proofs.Confluence
+import Aletheia.Proofs.MetaTheory
+import Aletheia.Proofs.CheckSoundness
 import Aletheia.Proofs.OTTConsistency
