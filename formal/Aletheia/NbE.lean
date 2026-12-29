@@ -528,6 +528,39 @@ def evalCast : Nat → Env → Level → Val → Val → Val → Val → CheckM 
       | _ => .ok (.neu (.cast level fromTy toTy eq val))
     | _, _ => .ok (.neu (.cast level fromTy toTy eq val))
 
+def evalCastIndCtorLoop : Nat → Env → String → List (String × Level) → Nat → List Val →
+    List (FieldDecl × Nat) → List (String × USort × Term) → List USort → List Val →
+    Val → Val → Val → List Val → List Val → List Val → CheckM (List Val)
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
+  | _, _, _, _, _, _, [], _, _, _, _, _, _, _, _, newFields => .ok newFields
+  | fuel + 1, genv, ctorName, lmap, totalFields, fields, (field, i) :: rest,
+      specs, stageUSorts, stageTys, pack1, pack2, curEq, env1, env2, newFields => do
+    let some fval := fields[i]? | .error s!"constructor `{ctorName}` arity mismatch"
+    let ftyT := field.ty.substLevels lmap
+    let fty1 ← eval fuel genv env1 ftyT
+    let fty2 ← eval fuel genv env2 ftyT
+    let fsort := field.sort.subst lmap
+    let some packUSort := stageUSorts.getLast? | .error "empty stage sorts"
+    let some packTy := stageTys.getLast? | .error "empty stage types"
+    let ftyCl := Closure.unpackTupleEval [] specs.length ftyT
+    let fieldEq := makeCongVal packUSort packTy fsort.sortOf (.sort fsort)
+      ftyCl pack1 pack2 fty1 curEq
+    let newF ← transportVal fuel genv fsort fty1 fty2 fieldEq fval
+    if i + 1 < totalFields then
+      let nextUSort := USort.sigmaSort packUSort fsort
+      let nextTy := Val.sigma s!"_f{i}" packUSort fsort packTy (.unpackTupleEval [] specs.length ftyT)
+      let pack1' := Val.pair pack1 fval nextTy
+      let pack2' := Val.pair pack2 newF nextTy
+      let sndEq := if fsort.isSProp then .ttS else .neu (.refl fsort fty2 newF)
+      let eqSigTy ← evalObsEq fuel genv nextUSort nextTy pack1' pack2'
+      let curEq' := Val.pair curEq sndEq eqSigTy
+      evalCastIndCtorLoop fuel genv ctorName lmap totalFields fields rest
+        (specs ++ [(field.name, fsort, ftyT)]) (stageUSorts ++ [nextUSort]) (stageTys ++ [nextTy])
+        pack1' pack2' curEq' (env1 ++ [fval]) (env2 ++ [newF]) (newFields ++ [newF])
+    else
+      evalCastIndCtorLoop fuel genv ctorName lmap totalFields fields rest
+        specs stageUSorts stageTys pack1 pack2 curEq (env1 ++ [fval]) (env2 ++ [newF]) (newFields ++ [newF])
+
 def evalCastIndCtor : Nat → Env → String → List Level → List Level → List Val → List Val → Val → Val → CheckM (Option Val)
   | 0, _, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
   | fuel + 1, genv, n1, ls1, ls2, p1, p2, eq, val => do
@@ -536,43 +569,12 @@ def evalCastIndCtor : Nat → Env → String → List Level → List Level → L
     let some ind := genv.getInductive n1 | return none
     let some ctor := ind.ctors[ctorIdx]? | .error s!"invalid ctorIdx {ctorIdx} for `{n1}`"
     let lmap := ind.levelMap ls1
-    let mut specs := ind.params.map fun p => (p.name, p.sort.subst lmap, p.ty.substLevels lmap)
-    let (stageUSorts0, stageTys0) ← packTelescopeStages fuel genv [] specs
-    let mut stageUSorts := stageUSorts0
-    let mut stageTys := stageTys0
-    let mut pack1 ← packLeftTuple p1 stageTys
-    let mut pack2 ← packLeftTuple p2 stageTys
-    let mut curEq := eq
-    let mut newFields : List Val := []
-    let mut env1 := p1
-    let mut env2 := p2
-    let totalFields := ctor.fields.length
-    for (field, i) in ctor.fields.zipIdx do
-      let some fval := fields[i]? | .error s!"constructor `{ctor.name}` arity mismatch"
-      let ftyT := field.ty.substLevels lmap
-      let fty1 ← eval fuel genv env1 ftyT
-      let fty2 ← eval fuel genv env2 ftyT
-      let fsort := field.sort.subst lmap
-      let some packUSort := stageUSorts.getLast? | .error "empty stage sorts"
-      let some packTy := stageTys.getLast? | .error "empty stage types"
-      let ftyCl := Closure.unpackTupleEval [] specs.length ftyT
-      let fieldEq := makeCongVal packUSort packTy fsort.sortOf (.sort fsort)
-        ftyCl pack1 pack2 fty1 curEq
-      let newF ← transportVal fuel genv fsort fty1 fty2 fieldEq fval
-      if i + 1 < totalFields then
-        let nextUSort := USort.sigmaSort packUSort fsort
-        let nextTy := Val.sigma s!"_f{i}" packUSort fsort packTy (.unpackTupleEval [] specs.length ftyT)
-        specs := specs ++ [(field.name, fsort, ftyT)]
-        stageUSorts := stageUSorts ++ [nextUSort]
-        stageTys := stageTys ++ [nextTy]
-        pack1 := .pair pack1 fval nextTy
-        pack2 := .pair pack2 newF nextTy
-        let sndEq := if fsort.isSProp then .ttS else .neu (.refl fsort fty2 newF)
-        let eqSigTy ← evalObsEq fuel genv nextUSort nextTy pack1 pack2
-        curEq := .pair curEq sndEq eqSigTy
-      env1 := env1 ++ [fval]
-      env2 := env2 ++ [newF]
-      newFields := newFields ++ [newF]
+    let specs := ind.params.map fun p => (p.name, p.sort.subst lmap, p.ty.substLevels lmap)
+    let (stageUSorts, stageTys) ← packTelescopeStages fuel genv [] specs
+    let pack1 ← packLeftTuple p1 stageTys
+    let pack2 ← packLeftTuple p2 stageTys
+    let newFields ← evalCastIndCtorLoop fuel genv ctor.name lmap ctor.fields.length fields
+      ctor.fields.zipIdx specs stageUSorts stageTys pack1 pack2 eq p1 p2 []
     .ok (some (.ctor indName ctorIdx ls2 p2 newFields))
 
 def evalQuotRec : Nat → Env → Level → Val → Val → Val → USort → Val → Val → Val → Val → CheckM Val
@@ -582,6 +584,29 @@ def evalQuotRec : Nat → Env → Level → Val → Val → Val → USort → Va
     | .quotMk _ _ _ _ v => apply fuel genv onMk v
     | .neu n => .ok (.neu (.quotRec level ty rel equiv motiveUSort motive onMk resp n))
     | _ => .error "NbE QuotRec: scrutinee is neither a quotient element nor neutral"
+
+def evalIndRecLoop : Nat → Env → String → String → List Level → USort →
+    List Val → Val → List Val → List (String × Level) → List Val →
+    List (FieldDecl × Nat) → Val → List Val → CheckM Val
+  | 0, _, _, _, _, _, _, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
+  | _, _, _, _, _, _, _, _, _, _, _, [], acc, _ => .ok acc
+  | fuel + 1, genv, indName, ctorName, levels, motiveUSort, params, motive, branches, lmap, fields,
+      (field, i) :: rest, acc, fenv => do
+    let some fv := fields[i]? | .error s!"constructor `{ctorName}` field count mismatch"
+    let acc1 ← apply fuel genv acc fv
+    let acc2 ← match field.recShape with
+      | .nonRec => .ok acc1
+      | .recField [] => do
+        let ih ← evalIndRec fuel genv indName levels motiveUSort params motive branches fv
+        apply fuel genv acc1 ih
+      | .recField ((firstName, _, firstDomT) :: restDoms) => do
+        let firstDomV ← eval fuel genv fenv (firstDomT.substLevels lmap)
+        let instRest := restDoms.map fun (zn, _, zt) => (zn, zt.substLevels lmap)
+        let ih := Val.lam firstName firstDomV
+          (.indRecIH indName levels motiveUSort params motive branches fv instRest fenv)
+        apply fuel genv acc1 ih
+    evalIndRecLoop fuel genv indName ctorName levels motiveUSort params motive branches lmap fields
+      rest acc2 (fenv ++ [fv])
 
 def evalIndRec : Nat → Env → String → List Level → USort → List Val → Val → List Val → Val → CheckM Val
   | 0, _, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
@@ -598,24 +623,8 @@ def evalIndRec : Nat → Env → String → List Level → USort → List Val �
         let some branch := branches[ctorIdx]?
           | .error s!"missing branch {ctorIdx} for `{indName}`"
         let lmap := ind.levelMap levels
-        let mut acc := branch
-        let mut fenv := params
-        for (field, i) in ctor.fields.zipIdx do
-          let some fv := fields[i]? | .error s!"constructor `{ctor.name}` field count mismatch"
-          acc ← apply fuel genv acc fv
-          match field.recShape with
-          | .nonRec => pure ()
-          | .recField [] =>
-            let ih ← evalIndRec fuel genv indName levels motiveUSort params motive branches fv
-            acc ← apply fuel genv acc ih
-          | .recField ((firstName, _, firstDomT) :: restDoms) =>
-            let firstDomV ← eval fuel genv fenv (firstDomT.substLevels lmap)
-            let instRest := restDoms.map fun (zn, _, zt) => (zn, zt.substLevels lmap)
-            let ih := Val.lam firstName firstDomV
-              (.indRecIH indName levels motiveUSort params motive branches fv instRest fenv)
-            acc ← apply fuel genv acc ih
-          fenv := fenv ++ [fv]
-        .ok acc
+        evalIndRecLoop fuel genv indName ctor.name levels motiveUSort params motive branches
+          lmap fields ctor.fields.zipIdx branch params
     | .neu n => .ok (.neu (.indRec indName levels motiveUSort params motive branches n))
     | _ => .error s!"NbE IndRec (`{indName}`): scrutinee is neither a matching constructor nor neutral"
 
@@ -624,10 +633,8 @@ def evalIndRec : Nat → Env → String → List Level → USort → List Val �
 def quoteHeadApps : Nat → Env → Lvl → String → List Level → List Val → CheckM Term
   | 0, _, _, _, _, _ => .error "evaluation fuel exhausted"
   | fuel + 1, genv, lvl, head, levels, args => do
-    let mut t := Term.const head levels
-    for v in args do
-      t := .app t (← quote fuel genv lvl v)
-    .ok t
+    let qArgs ← quoteList fuel genv lvl args
+    .ok (Term.apps (.const head levels) qArgs)
 
 def quoteList : Nat → Env → Lvl → List Val → CheckM (List Term)
   | 0, _, _, _ => .error "evaluation fuel exhausted"
@@ -857,49 +864,52 @@ def convVal : Nat → Env → Lvl → List Val → Val → Val → Bool → Chec
     | .neu n1, .neu n2 => convNeutral fuel genv lvl varTypes n1 n2
     | _, _ => .ok false
 
+def convValPairs : Nat → Env → Lvl → List Val → List (Val × Val) → CheckM Bool
+  | 0, _, _, _, _ => .error "evaluation fuel exhausted"
+  | _, _, _, _, [] => .ok true
+  | fuel + 1, genv, lvl, varTypes, (x, y) :: rest => do
+    if !(← convVal fuel genv lvl varTypes x y false) then return false
+    convValPairs fuel genv lvl varTypes rest
+
+def convTypedSpecPairs : Nat → Env → Lvl → List Val → List (String × Level) →
+    List Val → List ((USort × Term) × (Val × Val)) → CheckM Bool
+  | 0, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
+  | _, _, _, _, _, _, [] => .ok true
+  | fuel + 1, genv, lvl, varTypes, lmap, env, ((s, t), (x, y)) :: rest => do
+    if (s.subst lmap).isSProp then
+      convTypedSpecPairs fuel genv lvl varTypes lmap (env ++ [x]) rest
+    else
+      let ty ← eval fuel genv env (t.substLevels lmap)
+      if !(← convTyped fuel genv lvl varTypes ty x y) then return false
+      convTypedSpecPairs fuel genv lvl varTypes lmap (env ++ [x]) rest
+
 def convIndParams : Nat → Env → Lvl → List Val → String → List Level → List Val → List Val → CheckM Bool
   | 0, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
-  | fuel + 1, genv, lvl, varTypes, indName, levels, p1, p2 => do
-    if p1.length != p2.length then return false
-    match genv.getInductive indName with
-    | some ind =>
-      let lmap := ind.levelMap levels
-      let mut penv : List Val := []
-      for (param, (x, y)) in ind.params.zip (p1.zip p2) do
-        if (param.sort.subst lmap).isSProp then
-          penv := penv ++ [x]
-        else
-          let pty ← eval fuel genv penv (param.ty.substLevels lmap)
-          if !(← convTyped fuel genv lvl varTypes pty x y) then return false
-          penv := penv ++ [x]
-      .ok true
-    | none =>
-      for (x, y) in p1.zip p2 do
-        if !(← convVal fuel genv lvl varTypes x y false) then return false
-      .ok true
+  | fuel + 1, genv, lvl, varTypes, indName, levels, p1, p2 =>
+    if p1.length != p2.length then .ok false
+    else
+      match genv.getInductive indName with
+      | some ind =>
+        let lmap := ind.levelMap levels
+        let specs := ind.params.map fun p => (p.sort, p.ty)
+        convTypedSpecPairs fuel genv lvl varTypes lmap [] (specs.zip (p1.zip p2))
+      | none => convValPairs fuel genv lvl varTypes (p1.zip p2)
 
 def convCtorFields : Nat → Env → Lvl → List Val → String → Nat → List Level → List Val → List Val → List Val → Bool → CheckM Bool
   | 0, _, _, _, _, _, _, _, _, _, _ => .error "evaluation fuel exhausted"
-  | fuel + 1, genv, lvl, varTypes, indName, ctorIdx, levels, params, f1, f2, requireExactArity => do
+  | fuel + 1, genv, lvl, varTypes, indName, ctorIdx, levels, params, f1, f2, requireExactArity =>
     match genv.getInductive indName with
     | some ind =>
-      let some ctor := ind.ctors[ctorIdx]? | return false
-      if requireExactArity && f1.length != ctor.fields.length then return false
-      if f1.length != f2.length then return false
-      let lmap := ind.levelMap levels
-      let mut fenv := params
-      for (field, (x, y)) in ctor.fields.zip (f1.zip f2) do
-        if (field.sort.subst lmap).isSProp then
-          fenv := fenv ++ [x]
+      match ind.ctors[ctorIdx]? with
+      | none => .ok false
+      | some ctor =>
+        if requireExactArity && f1.length != ctor.fields.length then .ok false
+        else if f1.length != f2.length then .ok false
         else
-          let fty ← eval fuel genv fenv (field.ty.substLevels lmap)
-          if !(← convTyped fuel genv lvl varTypes fty x y) then return false
-          fenv := fenv ++ [x]
-      .ok true
-    | none =>
-      for (x, y) in f1.zip f2 do
-        if !(← convVal fuel genv lvl varTypes x y false) then return false
-      .ok true
+          let lmap := ind.levelMap levels
+          let specs := ctor.fields.map fun f => (f.sort, f.ty)
+          convTypedSpecPairs fuel genv lvl varTypes lmap params (specs.zip (f1.zip f2))
+    | none => convValPairs fuel genv lvl varTypes (f1.zip f2)
 
 def convNeutral : Nat → Env → Lvl → List Val → Neutral → Neutral → CheckM Bool
   | 0, _, _, _, _, _ => .error "evaluation fuel exhausted"
@@ -938,9 +948,7 @@ def convNeutral : Nat → Env → Lvl → List Val → Neutral → Neutral → C
       if !(← convVal fuel genv lvl varTypes m1 m2 false) then return false
       if !(← convNeutral fuel genv lvl varTypes s1 s2) then return false
       if ms1.isSProp then return true
-      for (a, b) in b1.zip b2 do
-        if !(← convVal fuel genv lvl varTypes a b false) then return false
-      .ok true
+      convValPairs fuel genv lvl varTypes (b1.zip b2)
     | .refl s1 t1 v1, .refl s2 t2 v2 => do
       if s1.isSProp != s2.isSProp then return false
       if !(← convVal fuel genv lvl varTypes t1 t2 false) then return false

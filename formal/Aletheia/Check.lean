@@ -95,6 +95,27 @@ def check : Nat → Env → LocalCtx → Term → Val → CheckM Unit
     else
       .ok ()
 
+def checkIndRecParams : Nat → Env → LocalCtx → List (String × Level) →
+    List Val → List (ParamDecl × Term) → CheckM (List Val)
+  | 0, _, _, _, _, _ => .error "typecheck fuel exhausted"
+  | _, _, _, _, paramVals, [] => .ok paramVals
+  | fuel + 1, genv, ctx, lmap, paramVals, (pDecl, pTerm) :: rest => do
+    let expectedTy ← NbE.eval fuel genv paramVals (pDecl.ty.substLevels lmap)
+    check fuel genv ctx pTerm expectedTy
+    let pv ← NbE.eval fuel genv ctx.vals pTerm
+    checkIndRecParams fuel genv ctx lmap (paramVals ++ [pv]) rest
+
+def checkIndRecBranches : Nat → Env → LocalCtx → InductiveDecl →
+    List Level → List Term → USort → Term → List (Term × Nat) → CheckM Unit
+  | 0, _, _, _, _, _, _, _, _ => .error "typecheck fuel exhausted"
+  | _, _, _, _, _, _, _, _, [] => .ok ()
+  | fuel + 1, genv, ctx, ind, levels, params, motiveUSort, motive, (branch, ci) :: rest => do
+    let some branchTyTerm := Env.indBranchType ind levels params motiveUSort motive ci
+      | .error s!"internal error computing branch {ci} type for `{ind.name}`"
+    let branchTyVal ← NbE.eval fuel genv ctx.vals branchTyTerm
+    check fuel genv ctx branch branchTyVal
+    checkIndRecBranches fuel genv ctx ind levels params motiveUSort motive rest
+
 def checkQuotParts : Nat → Env → LocalCtx → Level → Term → Term → Term → CheckM (Val × Val × Val)
   | 0, _, _, _, _, _, _ => .error "typecheck fuel exhausted"
   | fuel + 1, genv, ctx, level, ty, rel, equiv => do
@@ -297,21 +318,13 @@ def synth : Nat → Env → LocalCtx → Term → CheckM Val
         let indUSort := ind.sort.subst lmap
         if indUSort.isSProp && !motiveUSort.isSProp && !ind.ctors.isEmpty then
           .error s!"cannot eliminate SProp inductive `{indName}` into computational sort `{motiveUSort}`"
-        else
-          let mut paramVals : List Val := []
-          for (pDecl, pTerm) in ind.params.zip params do
-            let expectedTy ← NbE.eval fuel genv paramVals (pDecl.ty.substLevels lmap)
-            check fuel genv ctx pTerm expectedTy
-            paramVals := paramVals ++ [← NbE.eval fuel genv ctx.vals pTerm]
+        else do
+          let paramVals ← checkIndRecParams fuel genv ctx lmap [] (ind.params.zip params)
           let indVal := Val.ind indName levels paramVals
           let motiveTy := Val.pi "_" indUSort motiveUSort.sortOf indVal (.const (.sort motiveUSort))
           check fuel genv ctx motive motiveTy
           let motiveV ← NbE.eval fuel genv ctx.vals motive
-          for (branch, ci) in branches.zipIdx do
-            let some branchTyTerm := Env.indBranchType ind levels params motiveUSort motive ci
-              | .error s!"internal error computing branch {ci} type for `{indName}`"
-            let branchTyVal ← NbE.eval fuel genv ctx.vals branchTyTerm
-            check fuel genv ctx branch branchTyVal
+          checkIndRecBranches fuel genv ctx ind levels params motiveUSort motive branches.zipIdx
           check fuel genv ctx scrut indVal
           let scrutV ← NbE.eval fuel genv ctx.vals scrut
           NbE.apply fuel genv motiveV scrutV
@@ -371,22 +384,30 @@ def verifyStrictPositivityAndShape
       .ok (.recField doms)
   | _ => .error s!"`{indName}` occurs inside a non-strictly-positive or nested type constructor"
 
-def checkUniqueUnivParams (declName : String) (ups : List String) : Except String Unit := do
-  let mut seen : List String := []
-  for p in ups do
+def checkUniqueUnivParamsAux (declName : String) : List String → List String → Except String Unit
+  | _, [] => .ok ()
+  | seen, p :: rest =>
     if seen.contains p then
-      throw s!"duplicate universe parameter `{p}` in `{declName}`"
-    seen := p :: seen
+      .error s!"duplicate universe parameter `{p}` in `{declName}`"
+    else
+      checkUniqueUnivParamsAux declName (p :: seen) rest
 
-def checkTermUnivScope (declName : String) (allowed : List String) (t : Term) : Except String Unit := do
-  for p in t.collectLevelParams do
-    if !allowed.contains p then
-      throw s!"unbound universe parameter `{p}` in `{declName}`"
+def checkUniqueUnivParams (declName : String) (ups : List String) : Except String Unit :=
+  checkUniqueUnivParamsAux declName [] ups
 
-def checkUSortUnivScope (declName : String) (allowed : List String) (s : USort) : Except String Unit := do
-  for p in s.collectParams do
+def checkAllAllowed (declName : String) (allowed : List String) : List String → Except String Unit
+  | [] => .ok ()
+  | p :: rest =>
     if !allowed.contains p then
-      throw s!"unbound universe parameter `{p}` in `{declName}`"
+      .error s!"unbound universe parameter `{p}` in `{declName}`"
+    else
+      checkAllAllowed declName allowed rest
+
+def checkTermUnivScope (declName : String) (allowed : List String) (t : Term) : Except String Unit :=
+  checkAllAllowed declName allowed t.collectLevelParams
+
+def checkUSortUnivScope (declName : String) (allowed : List String) (s : USort) : Except String Unit :=
+  checkAllAllowed declName allowed s.collectParams
 
 def checkAxiom (fuel : Nat) (genv : Env) (name : String) (ups : List String) (ty : Term) (nc : Bool) : CheckM Env := do
   if (genv.get name).isSome then
@@ -417,6 +438,73 @@ def checkDef (fuel : Nat) (genv : Env) (name : String) (ups : List String) (ty b
       else
         .ok (genv.insert name (.defn ups ty tyUSort body isTheorem (markedNc || usesNc)))
 
+def checkCtorNames (genv : Env) (indName : String) :
+    List String → List (String × List (String × Term × USort)) → Except String Unit
+  | _, [] => .ok ()
+  | seen, (cname, _) :: rest =>
+    if cname == indName || seen.contains cname || (genv.get cname).isSome then
+      .error s!"duplicate or conflicting constructor name `{cname}` in inductive `{indName}`"
+    else
+      checkCtorNames genv indName (cname :: seen) rest
+
+def checkIndParams (fuel : Nat) (genv : Env) (indName : String) (ups : List String) :
+    LocalCtx → List ParamDecl → CheckM LocalCtx
+  | ctx, [] => .ok ctx
+  | ctx, p :: rest => do
+    checkTermUnivScope indName ups p.ty
+    checkUSortUnivScope indName ups p.sort
+    if !(← checkType fuel genv ctx p.ty).leq p.sort then
+      .error s!"inductive `{indName}` parameter `{p.name}` sort mismatch"
+    else
+      let pv ← NbE.eval fuel genv ctx.vals p.ty
+      checkIndParams fuel genv indName ups (ctx.push pv) rest
+
+def checkCtorFields (fuel : Nat) (checkEnv : Env) (indName cname : String)
+    (ups : List String) (expectedLevels : List Level) (nParams : Nat) (indSort : USort) :
+    LocalCtx → Nat → List (String × Term × USort) → CheckM (List FieldDecl)
+  | _, _, [] => .ok []
+  | fctx, fi, (fname, fty, fsort) :: rest => do
+    checkTermUnivScope cname ups fty
+    checkUSortUnivScope cname ups fsort
+    let recShape ← match verifyStrictPositivityAndShape indName expectedLevels nParams fi fty with
+      | .ok r => .ok r
+      | .error e => .error s!"strict positivity violation in constructor `{cname}` field `{fname}`: {e}"
+    let fs ← checkType fuel checkEnv fctx fty
+    if !fs.leq fsort then
+      .error s!"constructor `{cname}` field `{fname}` sort mismatch: expected <= {fsort}, got {fs}"
+    else
+      match indSort, fsort with
+      | .type indU, .type fU =>
+        if !fU.leq indU then
+          .error s!"universe inconsistency in inductive `{indName}`: field `{fname}` lives in Type {fU} > Type {indU}"
+        else do
+          let fv ← NbE.eval fuel checkEnv fctx.vals fty
+          let tail ← checkCtorFields fuel checkEnv indName cname ups expectedLevels nParams indSort (fctx.push fv) (fi + 1) rest
+          .ok ({ name := fname, ty := fty, sort := fsort, recShape } :: tail)
+      | _, _ => do
+        let fv ← NbE.eval fuel checkEnv fctx.vals fty
+        let tail ← checkCtorFields fuel checkEnv indName cname ups expectedLevels nParams indSort (fctx.push fv) (fi + 1) rest
+        .ok ({ name := fname, ty := fty, sort := fsort, recShape } :: tail)
+
+def checkIndCtors (fuel : Nat) (checkEnv : Env) (indName : String)
+    (ups : List String) (expectedLevels : List Level) (nParams : Nat) (indSort : USort)
+    (paramCtx : LocalCtx) :
+    List (String × List (String × Term × USort)) → CheckM (List CtorDecl)
+  | [] => .ok []
+  | (cname, rawFields) :: rest => do
+    let fields ← checkCtorFields fuel checkEnv indName cname ups expectedLevels nParams indSort paramCtx 0 rawFields
+    let tail ← checkIndCtors fuel checkEnv indName ups expectedLevels nParams indSort paramCtx rest
+    .ok ({ name := cname, fields } :: tail)
+
+def registerCtors (fullInd : InductiveDecl) : Nat → List CtorDecl → Env → CheckM Env
+  | _, [], env => .ok env
+  | ci, ctor :: rest, env =>
+    match Env.ctorType fullInd ci with
+    | none => .error s!"internal error constructing type of constructor `{ctor.name}`"
+    | some (ctorTy, ctorUSort) =>
+      registerCtors fullInd (ci + 1) rest
+        (env.insert ctor.name (.ctorDecl fullInd.name ci fullInd.univParams ctorTy ctorUSort))
+
 def checkInductive (fuel : Nat) (genv : Env) (name : String) (ups : List String)
     (params : List ParamDecl) (sort : USort)
     (rawCtors : List (String × List (String × Term × USort))) : CheckM Env := do
@@ -425,58 +513,20 @@ def checkInductive (fuel : Nat) (genv : Env) (name : String) (ups : List String)
   else
     checkUniqueUnivParams name ups
     checkUSortUnivScope name ups sort
-    let mut seenCtors : List String := []
-    for (cname, _) in rawCtors do
-      if cname == name || seenCtors.contains cname || (genv.get cname).isSome then
-        throw s!"duplicate or conflicting constructor name `{cname}` in inductive `{name}`"
-      seenCtors := cname :: seenCtors
-    let mut ctx := LocalCtx.empty
-    for p in params do
-      checkTermUnivScope name ups p.ty
-      checkUSortUnivScope name ups p.sort
-      if !(← checkType fuel genv ctx p.ty).leq p.sort then
-        throw s!"inductive `{name}` parameter `{p.name}` sort mismatch"
-      let pv ← NbE.eval fuel genv ctx.vals p.ty
-      ctx := ctx.push pv
+    checkCtorNames genv name [] rawCtors
+    let ctx ← checkIndParams fuel genv name ups LocalCtx.empty params
     let nParams := params.length
     let expectedLevels := ups.map Level.param
     let tempInd : InductiveDecl := { name, univParams := ups, params, sort, ctors := [] }
     let checkEnv := genv.insert name (.inductiveDecl tempInd)
-    let mut verifiedCtors : List CtorDecl := []
-    for (cname, rawFields) in rawCtors do
-      let mut fctx := ctx
-      let mut fields : List FieldDecl := []
-      for ((fname, fty, fsort), fi) in rawFields.zipIdx do
-        checkTermUnivScope cname ups fty
-        checkUSortUnivScope cname ups fsort
-        let recShape ← match verifyStrictPositivityAndShape name expectedLevels nParams fi fty with
-          | .ok r => .ok r
-          | .error e => .error s!"strict positivity violation in constructor `{cname}` field `{fname}`: {e}"
-        let fs ← checkType fuel checkEnv fctx fty
-        if !fs.leq fsort then
-          throw s!"constructor `{cname}` field `{fname}` sort mismatch: expected <= {fsort}, got {fs}"
-        match sort, fsort with
-        | .type indU, .type fU =>
-          if !fU.leq indU then
-            throw s!"universe inconsistency in inductive `{name}`: field `{fname}` lives in Type {fU} > Type {indU}"
-        | _, _ => pure ()
-        let fv ← NbE.eval fuel checkEnv fctx.vals fty
-        fctx := fctx.push fv
-        fields := fields ++ [{ name := fname, ty := fty, sort := fsort, recShape }]
-      verifiedCtors := verifiedCtors ++ [{ name := cname, fields }]
+    let verifiedCtors ← checkIndCtors fuel checkEnv name ups expectedLevels nParams sort ctx rawCtors
     let fullInd : InductiveDecl := { name, univParams := ups, params, sort, ctors := verifiedCtors }
-    let mut nextEnv := genv.insert name (.inductiveDecl fullInd)
-    for (ctor, ci) in verifiedCtors.zipIdx do
-      let some (ctorTy, ctorUSort) := Env.ctorType fullInd ci
-        | throw s!"internal error constructing type of constructor `{ctor.name}`"
-      nextEnv := nextEnv.insert ctor.name (.ctorDecl name ci ups ctorTy ctorUSort)
-    .ok nextEnv
+    let nextEnv := genv.insert name (.inductiveDecl fullInd)
+    registerCtors fullInd 0 verifiedCtors nextEnv
 
-/-- Replay and independently verify every declaration from a `.alecore` file. -/
-def checkDecls (decls : List RawDecl) (fuelLimit : Nat := defaultFuel) : Except String (Env × Nat) := do
-  let mut env := Env.empty
-  let mut count := 0
-  for d in decls do
+def checkDeclsAux (fuelLimit : Nat) : List RawDecl → Env → Nat → Except String (Env × Nat)
+  | [], env, count => .ok (env, count)
+  | d :: rest, env, count =>
     let declName := match d with
       | .axiomDecl n .. | .defn n .. | .inductiveDecl n .. => n
     let res : CheckM Env := match d with
@@ -484,12 +534,12 @@ def checkDecls (decls : List RawDecl) (fuelLimit : Nat := defaultFuel) : Except 
       | .defn n ups ty body isThm nc => checkDef fuelLimit env n ups ty body isThm nc
       | .inductiveDecl n ups ps s cs => checkInductive fuelLimit env n ups ps s cs
     match res with
-    | .ok nextEnv =>
-      env := nextEnv
-      count := count + 1
-    | .error err =>
-      throw s!"in declaration `{declName}`: {err}"
-  .ok (env, count)
+    | .ok nextEnv => checkDeclsAux fuelLimit rest nextEnv (count + 1)
+    | .error err => .error s!"in declaration `{declName}`: {err}"
+
+/-- Replay and independently verify every declaration from a `.alecore` file. -/
+def checkDecls (decls : List RawDecl) (fuelLimit : Nat := defaultFuel) : Except String (Env × Nat) :=
+  checkDeclsAux fuelLimit decls Env.empty 0
 
 end Check
 
