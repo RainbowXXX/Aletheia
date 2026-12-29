@@ -36,13 +36,19 @@ inductive Term where
 
 namespace Term
 
-def beqList (f : Term → Term → Bool) : List Term → List Term → Bool
-  | [], [] => true
-  | x :: xs, y :: ys => f x y && beqList f xs ys
-  | _, _ => false
+def mapSort (onLevel : Level → Level) : USort → USort
+  | .sprop => .sprop
+  | .type l => .type (onLevel l)
 
-/-- Structural equality on `Term` (with semantic `Level`/`USort` equality). -/
-partial def beq : Term → Term → Bool
+def foldSort {α : Type} (onLevel : Level → α → α) (s : USort) (a : α) : α :=
+  match s with
+  | .sprop => a
+  | .type l => onLevel l a
+
+mutual
+
+/-- Total structural equality on `Term` (with semantic `Level`/`USort` equality). -/
+def beq : Term → Term → Bool
   | .var i, .var j => i == j
   | .const n1 ls1, .const n2 ls2 => n1 == n2 && ls1 == ls2
   | .sort s1, .sort s2 => s1 == s2
@@ -76,9 +82,16 @@ partial def beq : Term → Term → Bool
     l1 == l2 && beq t1 t2 && beq r1 r2 && beq e1 e2 && ms1 == ms2 &&
     beq m1 m2 && beq o1 o2 && beq rp1 rp2 && beq sc1 sc2
   | .indRec i1 ls1 ms1 ps1 m1 bs1 sc1, .indRec i2 ls2 ms2 ps2 m2 bs2 sc2 =>
-    i1 == i2 && ls1 == ls2 && ms1 == ms2 && beqList beq ps1 ps2 &&
-    beq m1 m2 && beqList beq bs1 bs2 && beq sc1 sc2
+    i1 == i2 && ls1 == ls2 && ms1 == ms2 && beqTermList ps1 ps2 &&
+    beq m1 m2 && beqTermList bs1 bs2 && beq sc1 sc2
   | _, _ => false
+
+def beqTermList : List Term → List Term → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => beq x y && beqTermList xs ys
+  | _, _ => false
+
+end
 
 instance : BEq Term where
   beq := Term.beq
@@ -86,55 +99,84 @@ instance : BEq Term where
 def apps (f : Term) (args : List Term) : Term :=
   args.foldl Term.app f
 
-/-- Single canonical binder-aware map over variables and universe levels/sorts. -/
-partial def mapTerm (onVar : Ix → Nat → Term) (onLevel : Level → Level)
+mutual
+
+/-- Total single canonical binder-aware map over variables and universe levels/sorts. -/
+def mapTerm (onVar : Ix → Nat → Term) (onLevel : Level → Level)
     (depth : Nat) : Term → Term
   | .var i => onVar i depth
   | .const n ls => .const n (ls.map onLevel)
-  | .sort s => .sort (mapSort s)
+  | .sort s => .sort (mapSort onLevel s)
   | .pi n ds cs dom cod =>
-    .pi n (mapSort ds) (mapSort cs) (go depth dom) (go (depth + 1) cod)
+    .pi n (mapSort onLevel ds) (mapSort onLevel cs)
+      (mapTerm onVar onLevel depth dom) (mapTerm onVar onLevel (depth + 1) cod)
   | .lam n dom body =>
-    .lam n (go depth dom) (go (depth + 1) body)
-  | .app f a => .app (go depth f) (go depth a)
+    .lam n (mapTerm onVar onLevel depth dom) (mapTerm onVar onLevel (depth + 1) body)
+  | .app f a => .app (mapTerm onVar onLevel depth f) (mapTerm onVar onLevel depth a)
   | .sigma n fs ss a b =>
-    .sigma n (mapSort fs) (mapSort ss) (go depth a) (go (depth + 1) b)
-  | .pair a b sigTy => .pair (go depth a) (go depth b) (go depth sigTy)
-  | .fst p => .fst (go depth p)
-  | .snd p => .snd (go depth p)
+    .sigma n (mapSort onLevel fs) (mapSort onLevel ss)
+      (mapTerm onVar onLevel depth a) (mapTerm onVar onLevel (depth + 1) b)
+  | .pair a b sigTy =>
+    .pair (mapTerm onVar onLevel depth a) (mapTerm onVar onLevel depth b) (mapTerm onVar onLevel depth sigTy)
+  | .fst p => .fst (mapTerm onVar onLevel depth p)
+  | .snd p => .snd (mapTerm onVar onLevel depth p)
   | .unitS => .unitS
   | .ttS => .ttS
   | .emptyS => .emptyS
-  | .exfalso target proof => .exfalso (go depth target) (go depth proof)
-  | .obsEq s ty l r => .obsEq (mapSort s) (go depth ty) (go depth l) (go depth r)
-  | .refl s ty v => .refl (mapSort s) (go depth ty) (go depth v)
+  | .exfalso target proof =>
+    .exfalso (mapTerm onVar onLevel depth target) (mapTerm onVar onLevel depth proof)
+  | .obsEq s ty l r =>
+    .obsEq (mapSort onLevel s) (mapTerm onVar onLevel depth ty)
+      (mapTerm onVar onLevel depth l) (mapTerm onVar onLevel depth r)
+  | .refl s ty v =>
+    .refl (mapSort onLevel s) (mapTerm onVar onLevel depth ty) (mapTerm onVar onLevel depth v)
   | .substS s ty m l r e p =>
-    .substS (mapSort s) (go depth ty) (go depth m) (go depth l) (go depth r) (go depth e) (go depth p)
+    .substS (mapSort onLevel s) (mapTerm onVar onLevel depth ty) (mapTerm onVar onLevel depth m)
+      (mapTerm onVar onLevel depth l) (mapTerm onVar onLevel depth r)
+      (mapTerm onVar onLevel depth e) (mapTerm onVar onLevel depth p)
   | .cast lvl f t e v =>
-    .cast (onLevel lvl) (go depth f) (go depth t) (go depth e) (go depth v)
+    .cast (onLevel lvl) (mapTerm onVar onLevel depth f) (mapTerm onVar onLevel depth t)
+      (mapTerm onVar onLevel depth e) (mapTerm onVar onLevel depth v)
   | .castRefl lvl ty e v =>
-    .castRefl (onLevel lvl) (go depth ty) (go depth e) (go depth v)
+    .castRefl (onLevel lvl) (mapTerm onVar onLevel depth ty)
+      (mapTerm onVar onLevel depth e) (mapTerm onVar onLevel depth v)
   | .quot lvl ty rel eqv =>
-    .quot (onLevel lvl) (go depth ty) (go depth rel) (go depth eqv)
+    .quot (onLevel lvl) (mapTerm onVar onLevel depth ty)
+      (mapTerm onVar onLevel depth rel) (mapTerm onVar onLevel depth eqv)
   | .quotMk lvl ty rel eqv v =>
-    .quotMk (onLevel lvl) (go depth ty) (go depth rel) (go depth eqv) (go depth v)
+    .quotMk (onLevel lvl) (mapTerm onVar onLevel depth ty) (mapTerm onVar onLevel depth rel)
+      (mapTerm onVar onLevel depth eqv) (mapTerm onVar onLevel depth v)
   | .quotRec lvl ty rel eqv ms m onMk resp sc =>
-    .quotRec (onLevel lvl) (go depth ty) (go depth rel) (go depth eqv) (mapSort ms)
-      (go depth m) (go depth onMk) (go depth resp) (go depth sc)
+    .quotRec (onLevel lvl) (mapTerm onVar onLevel depth ty) (mapTerm onVar onLevel depth rel)
+      (mapTerm onVar onLevel depth eqv) (mapSort onLevel ms)
+      (mapTerm onVar onLevel depth m) (mapTerm onVar onLevel depth onMk)
+      (mapTerm onVar onLevel depth resp) (mapTerm onVar onLevel depth sc)
   | .indRec ind ls ms ps m bs sc =>
-    .indRec ind (ls.map onLevel) (mapSort ms)
-      (ps.map (go depth)) (go depth m) (bs.map (go depth)) (go depth sc)
-where
-  mapSort : USort → USort
-    | .sprop => .sprop
-    | .type l => .type (onLevel l)
-  go d t := mapTerm onVar onLevel d t
+    .indRec ind (ls.map onLevel) (mapSort onLevel ms)
+      (mapTermList onVar onLevel depth ps) (mapTerm onVar onLevel depth m)
+      (mapTermList onVar onLevel depth bs) (mapTerm onVar onLevel depth sc)
+
+def mapTermList (onVar : Ix → Nat → Term) (onLevel : Level → Level)
+    (depth : Nat) : List Term → List Term
+  | [] => []
+  | t :: ts => mapTerm onVar onLevel depth t :: mapTermList onVar onLevel depth ts
+
+end
 
 def shift (delta : Int) (cutoff : Nat) (t : Term) : Term :=
   if delta == 0 then t
   else mapTerm
     (fun i d =>
       if i >= cutoff + d then .var ((Int.ofNat i + delta).toNat)
+      else .var i)
+    id 0 t
+
+/-- Single capture-avoiding substitution `t[val / ix]` (matching Rust `src/core.rs`). -/
+def subst (t : Term) (ix : Nat) (val : Term) : Term :=
+  mapTerm
+    (fun i d =>
+      if i == ix + d then val.shift (Int.ofNat d) 0
+      else if i > ix + d then .var (i - 1)
       else .var i)
     id 0 t
 
@@ -145,65 +187,99 @@ def substLevels (env : List (String × Level)) (t : Term) : Term :=
   if env.isEmpty then t
   else mapTerm (fun i _ => .var i) (Level.subst env) 0 t
 
-/-- Single canonical read-only fold over variables, constants, and universe levels. -/
-partial def foldTerm {α : Type}
+mutual
+
+/-- Total single canonical read-only fold over variables, constants, and universe levels. -/
+def foldTerm {α : Type}
     (onVar : Ix → Nat → α → α)
     (onConst : String → α → α)
     (onLevel : Level → α → α)
     (depth : Nat) (acc : α) : Term → α
   | .var i => onVar i depth acc
   | .const n ls => ls.foldl (fun a l => onLevel l a) (onConst n acc)
-  | .sort s => foldSort s acc
+  | .sort s => foldSort onLevel s acc
   | .pi _ ds cs dom cod =>
-    let a := foldSort ds (foldSort cs acc)
-    let a := go depth a dom
-    go (depth + 1) a cod
+    let a := foldSort onLevel ds (foldSort onLevel cs acc)
+    let a := foldTerm onVar onConst onLevel depth a dom
+    foldTerm onVar onConst onLevel (depth + 1) a cod
   | .lam _ dom body =>
-    let a := go depth acc dom
-    go (depth + 1) a body
-  | .app f x => go depth (go depth acc f) x
+    let a := foldTerm onVar onConst onLevel depth acc dom
+    foldTerm onVar onConst onLevel (depth + 1) a body
+  | .app f x => foldTerm onVar onConst onLevel depth (foldTerm onVar onConst onLevel depth acc f) x
   | .sigma _ fs ss a b =>
-    let acc1 := foldSort fs (foldSort ss acc)
-    let acc2 := go depth acc1 a
-    go (depth + 1) acc2 b
-  | .pair a b sigTy => go depth (go depth (go depth acc a) b) sigTy
-  | .fst p => go depth acc p
-  | .snd p => go depth acc p
+    let acc1 := foldSort onLevel fs (foldSort onLevel ss acc)
+    let acc2 := foldTerm onVar onConst onLevel depth acc1 a
+    foldTerm onVar onConst onLevel (depth + 1) acc2 b
+  | .pair a b sigTy =>
+    foldTerm onVar onConst onLevel depth
+      (foldTerm onVar onConst onLevel depth (foldTerm onVar onConst onLevel depth acc a) b) sigTy
+  | .fst p => foldTerm onVar onConst onLevel depth acc p
+  | .snd p => foldTerm onVar onConst onLevel depth acc p
   | .unitS | .ttS | .emptyS => acc
-  | .exfalso target proof => go depth (go depth acc target) proof
-  | .obsEq s ty l r => go depth (go depth (go depth (foldSort s acc) ty) l) r
-  | .refl s ty v => go depth (go depth (foldSort s acc) ty) v
+  | .exfalso target proof =>
+    foldTerm onVar onConst onLevel depth (foldTerm onVar onConst onLevel depth acc target) proof
+  | .obsEq s ty l r =>
+    foldTerm onVar onConst onLevel depth
+      (foldTerm onVar onConst onLevel depth
+        (foldTerm onVar onConst onLevel depth (foldSort onLevel s acc) ty) l) r
+  | .refl s ty v =>
+    foldTerm onVar onConst onLevel depth
+      (foldTerm onVar onConst onLevel depth (foldSort onLevel s acc) ty) v
   | .substS s ty m l r e p =>
-    go depth (go depth (go depth (go depth (go depth (go depth (foldSort s acc) ty) m) l) r) e) p
+    let a := foldSort onLevel s acc
+    let a := foldTerm onVar onConst onLevel depth a ty
+    let a := foldTerm onVar onConst onLevel depth a m
+    let a := foldTerm onVar onConst onLevel depth a l
+    let a := foldTerm onVar onConst onLevel depth a r
+    let a := foldTerm onVar onConst onLevel depth a e
+    foldTerm onVar onConst onLevel depth a p
   | .cast lvl f t e v =>
-    go depth (go depth (go depth (go depth (onLevel lvl acc) f) t) e) v
+    let a := onLevel lvl acc
+    let a := foldTerm onVar onConst onLevel depth a f
+    let a := foldTerm onVar onConst onLevel depth a t
+    let a := foldTerm onVar onConst onLevel depth a e
+    foldTerm onVar onConst onLevel depth a v
   | .castRefl lvl ty e v =>
-    go depth (go depth (go depth (onLevel lvl acc) ty) e) v
+    let a := onLevel lvl acc
+    let a := foldTerm onVar onConst onLevel depth a ty
+    let a := foldTerm onVar onConst onLevel depth a e
+    foldTerm onVar onConst onLevel depth a v
   | .quot lvl ty rel eqv =>
-    go depth (go depth (go depth (onLevel lvl acc) ty) rel) eqv
+    let a := onLevel lvl acc
+    let a := foldTerm onVar onConst onLevel depth a ty
+    let a := foldTerm onVar onConst onLevel depth a rel
+    foldTerm onVar onConst onLevel depth a eqv
   | .quotMk lvl ty rel eqv v =>
-    go depth (go depth (go depth (go depth (onLevel lvl acc) ty) rel) eqv) v
+    let a := onLevel lvl acc
+    let a := foldTerm onVar onConst onLevel depth a ty
+    let a := foldTerm onVar onConst onLevel depth a rel
+    let a := foldTerm onVar onConst onLevel depth a eqv
+    foldTerm onVar onConst onLevel depth a v
   | .quotRec lvl ty rel eqv ms m onMk resp sc =>
-    let a := foldSort ms (onLevel lvl acc)
-    let a := go depth a ty
-    let a := go depth a rel
-    let a := go depth a eqv
-    let a := go depth a m
-    let a := go depth a onMk
-    let a := go depth a resp
-    go depth a sc
+    let a := foldSort onLevel ms (onLevel lvl acc)
+    let a := foldTerm onVar onConst onLevel depth a ty
+    let a := foldTerm onVar onConst onLevel depth a rel
+    let a := foldTerm onVar onConst onLevel depth a eqv
+    let a := foldTerm onVar onConst onLevel depth a m
+    let a := foldTerm onVar onConst onLevel depth a onMk
+    let a := foldTerm onVar onConst onLevel depth a resp
+    foldTerm onVar onConst onLevel depth a sc
   | .indRec _ ls ms ps m bs sc =>
-    let a := ls.foldl (fun a l => onLevel l a) (foldSort ms acc)
-    let a := ps.foldl (go depth) a
-    let a := go depth a m
-    let a := bs.foldl (go depth) a
-    go depth a sc
-where
-  foldSort (s : USort) (a : α) : α :=
-    match s with
-    | .sprop => a
-    | .type l => onLevel l a
-  go d a t := foldTerm onVar onConst onLevel d a t
+    let a := ls.foldl (fun a l => onLevel l a) (foldSort onLevel ms acc)
+    let a := foldTermList onVar onConst onLevel depth a ps
+    let a := foldTerm onVar onConst onLevel depth a m
+    let a := foldTermList onVar onConst onLevel depth a bs
+    foldTerm onVar onConst onLevel depth a sc
+
+def foldTermList {α : Type}
+    (onVar : Ix → Nat → α → α)
+    (onConst : String → α → α)
+    (onLevel : Level → α → α)
+    (depth : Nat) (acc : α) : List Term → α
+  | [] => acc
+  | t :: ts => foldTermList onVar onConst onLevel depth (foldTerm onVar onConst onLevel depth acc t) ts
+
+end
 
 def mentions (varIx : Nat) (t : Term) : Bool :=
   foldTerm (fun i d b => b || i == d) (fun _ b => b) (fun _ b => b) varIx false t

@@ -3,3 +3,8 @@ import Aletheia.Syntax
 import Aletheia.SExpr
 import Aletheia.NbE
 import Aletheia.Check
+import Aletheia.Proofs.LevelSoundness
+import Aletheia.Proofs.SyntaxSoundness
+import Aletheia.Proofs.NbECheckSoundness
+import Aletheia.Proofs.UniverseSubst
+import Aletheia.Proofs.OTTConsistency
