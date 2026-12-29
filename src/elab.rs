@@ -91,12 +91,14 @@ pub struct RecDefInfo {
     pub rec_param_idx: usize,
     /// Index of the recursive scrutinee among explicit params only (when implicit args are omitted in self-call).
     pub rec_explicit_idx: usize,
+    /// Leading parameters before `rec_param_idx`: `(de Bruijn level, BinderKind)`.
+    pub leading_params: Vec<(usize, BinderKind)>,
     /// Total number of `def` params.
     pub total_params: usize,
     /// Remaining param names after `rec_param_idx` (captured in motive).
     pub trailing_param_names: Vec<String>,
-    /// Active recursive variable name -> `(de Bruijn level of IH in ElabCtx, higher-order arity)`.
-    pub ih_map: HashMap<String, (usize, usize)>,
+    /// Active recursive field de Bruijn level -> `(de Bruijn level of IH in ElabCtx, higher-order arity)`.
+    pub ih_map: HashMap<usize, (usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -153,6 +155,13 @@ impl ElabCtx {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleLoadState {
+    Loading,
+    Loaded,
+}
+
+#[derive(Clone)]
 pub struct ElabState {
     pub env: Environment,
     pub binder_infos: HashMap<String, Vec<BinderKind>>,
@@ -161,7 +170,7 @@ pub struct ElabState {
     pub quotients: HashMap<String, QuotientInfo>,
     pub simp_lemmas: Vec<String>,
     pub search_paths: Vec<PathBuf>,
-    pub loaded_files: HashSet<PathBuf>,
+    pub loaded_files: HashMap<PathBuf, ModuleLoadState>,
     pub outputs: Vec<String>,
     pub instance_counter: usize,
 }
@@ -176,7 +185,7 @@ impl ElabState {
             quotients: HashMap::new(),
             simp_lemmas: Vec::new(),
             search_paths: vec![PathBuf::from("."), PathBuf::from("stdlib")],
-            loaded_files: HashSet::new(),
+            loaded_files: HashMap::new(),
             outputs: Vec::new(),
             instance_counter: 0,
         }
@@ -199,17 +208,38 @@ impl ElabState {
         Ok(())
     }
 
-    /// Load a `.ale` file from disk.
+    /// Load a `.ale` file from disk transactionally:
+    /// on any read/parse/elaboration error, rolls back all environment & metadata changes!
     pub fn load_file(&mut self, path: &Path) -> Result<(), ElabError> {
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if self.loaded_files.contains(&canon) {
-            return Ok(());
+        match self.loaded_files.get(&canon) {
+            Some(ModuleLoadState::Loaded) => return Ok(()),
+            Some(ModuleLoadState::Loading) => {
+                return Err(ElabError::plain(format!(
+                    "cyclic import detected while loading `{}`",
+                    path.display()
+                )));
+            }
+            None => {}
         }
-        self.loaded_files.insert(canon.clone());
-        let src = std::fs::read_to_string(path).map_err(|e| {
-            ElabError::plain(format!("failed to read `{}`: {e}", path.display()))
-        })?;
-        self.load_source(&src, path.parent())
+        let snapshot = self.clone();
+        self.loaded_files.insert(canon.clone(), ModuleLoadState::Loading);
+        let result = (|| {
+            let src = std::fs::read_to_string(path).map_err(|e| {
+                ElabError::plain(format!("failed to read `{}`: {e}", path.display()))
+            })?;
+            self.load_source(&src, path.parent())
+        })();
+        match result {
+            Ok(()) => {
+                self.loaded_files.insert(canon, ModuleLoadState::Loaded);
+                Ok(())
+            }
+            Err(e) => {
+                *self = snapshot;
+                Err(e)
+            }
+        }
     }
 
     fn resolve_import(&self, spec: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
@@ -954,10 +984,14 @@ impl ElabState {
 
         // Build context up to `rec_idx` (exclusive)
         let mut ctx = ElabCtx::new();
-        for (n, _, t) in &flat_binders[..rec_idx] {
+        let mut leading_params = Vec::with_capacity(rec_idx);
+        for (pi, (n, _, t)) in flat_binders[..rec_idx].iter().enumerate() {
             let tv = nbe::eval(&self.env, &ctx.vals, t)
                 .map_err(|e| ElabError::new(e.0, span))?;
-            ctx.push(n.clone(), tv, BinderKind::Explicit);
+            let p_lvl = ctx.lvl();
+            let p_kind = binder_kinds[pi];
+            leading_params.push((p_lvl, p_kind));
+            ctx.push(n.clone(), tv, p_kind);
         }
         let scrut_ty_val = nbe::eval(&self.env, &ctx.vals, &flat_binders[rec_idx].2)
             .map_err(|e| ElabError::new(e.0, span))?;
@@ -972,6 +1006,8 @@ impl ElabState {
         let Some(ind) = self.env.get_inductive(ind_name) else {
             return Ok(None);
         };
+
+        validate_match_arms(&ind, arms)?;
 
         // Check if `body` actually mentions `fn_name` (if not, normal match elaboration works too,
         // or we can handle both right here cleanly!)
@@ -1038,7 +1074,8 @@ impl ElabState {
                 };
                 let dom_term = nbe::quote(&self.env, ctx.lvl(), dom)
                     .map_err(|e| ElabError::new(e.0, arm.span))?;
-                let var_val = Val::var(ctx.lvl());
+                let field_lvl = ctx.lvl();
+                let var_val = Val::var(field_lvl);
                 ctx.push(var_name.clone(), dom.clone(), BinderKind::Explicit);
                 branch_binders.push((var_name.clone(), dom_term));
                 cur_branch_ty = nbe::apply_closure(&self.env, cod, var_val)
@@ -1055,7 +1092,7 @@ impl ElabState {
                     let ih_val = Val::var(ih_lvl);
                     ctx.push(ih_name.clone(), ih_dom.clone(), BinderKind::Explicit);
                     branch_binders.push((ih_name, ih_dom_term));
-                    ih_map.insert(var_name, (ih_lvl, field.rec_shape.arity()));
+                    ih_map.insert(field_lvl, (ih_lvl, field.rec_shape.arity()));
                     cur_branch_ty = nbe::apply_closure(&self.env, ih_cod, ih_val)
                         .map_err(|e| ElabError::new(e.0, arm.span))?;
                 }
@@ -1084,6 +1121,7 @@ impl ElabState {
                 fn_name: fn_name.to_string(),
                 rec_param_idx: rec_idx,
                 rec_explicit_idx,
+                leading_params: leading_params.clone(),
                 total_params: flat_binders.len(),
                 trailing_param_names: trailing_names.clone(),
                 ih_map,
@@ -2103,51 +2141,111 @@ impl ElabState {
 
         // Check if this is a structural recursive self-call inside a recursive `def`
         // (supports both direct `f k ...` and higher-order `f (g b₁ ... bᵣ) ...` for W-types!).
-        if let SExpr::Var(head_name, _, span) | SExpr::ExplicitVar(head_name, _, span) = cur {
+        if let SExpr::Var(head_name, head_lvls, span) | SExpr::ExplicitVar(head_name, head_lvls, span) = cur {
             let is_explicit_at = matches!(cur, SExpr::ExplicitVar(..));
-            if let Some(rec) = ctx.rec_info.clone() {
-                if head_name == &rec.fn_name {
-                    let target_pos = if is_explicit_at {
-                        rec.rec_param_idx
-                    } else {
-                        rec.rec_explicit_idx
-                    };
-                    if args.len() > target_pos {
-                        // Unwind `args[target_pos]` into `(var_name, ho_args)`!
-                        let mut ho_args: Vec<&SExpr> = Vec::new();
-                        let mut scrut_cur = args[target_pos];
-                        while let SExpr::App(hf, ha, _) = scrut_cur {
-                            ho_args.push(ha.as_ref());
-                            scrut_cur = hf.as_ref();
-                        }
-                        ho_args.reverse();
-                        if let SExpr::Var(arg_var, _, _) = scrut_cur {
-                            if let Some(&(ih_lvl, rec_arity)) = rec.ih_map.get(arg_var) {
-                                if ho_args.len() == rec_arity {
-                                    let ih_ix = ctx.lvl() - 1 - ih_lvl;
-                                    let mut term = Term::var(ih_ix);
-                                    let mut cur_ty = ctx.types[ih_lvl].clone();
-                                    // First apply higher-order domain arguments `b₁ .. bᵣ`,
-                                    // then apply trailing arguments after `target_pos`!
-                                    for arg_expr in
-                                        ho_args.into_iter().chain(args[target_pos + 1..].iter().copied())
-                                    {
-                                        let Val::Pi { dom, cod, .. } = cur_ty.as_ref() else {
-                                            return Err(ElabError::new(
-                                                "too many arguments in recursive call",
-                                                *span,
-                                            ));
-                                        };
-                                        let at = self.check(ctx, arg_expr, dom)?;
-                                        let av = nbe::eval(&self.env, &ctx.vals, &at)
-                                            .map_err(|e| ElabError::new(e.0, *span))?;
-                                        term = Term::app(term, at);
-                                        cur_ty = nbe::apply_closure(&self.env, cod, av)
-                                            .map_err(|e| ElabError::new(e.0, *span))?;
+            let is_shadowed_head = !is_explicit_at && ctx.lookup(head_name).is_some();
+            if !is_shadowed_head && head_lvls.is_empty() {
+                if let Some(rec) = ctx.rec_info.clone() {
+                    if head_name == &rec.fn_name {
+                        let target_pos = if is_explicit_at {
+                            rec.rec_param_idx
+                        } else {
+                            rec.rec_explicit_idx
+                        };
+                        if args.len() > target_pos {
+                            // Unwind `args[target_pos]` into `(var_name, ho_args)`!
+                            let mut ho_args: Vec<&SExpr> = Vec::new();
+                            let mut scrut_cur = args[target_pos];
+                            while let SExpr::App(hf, ha, _) = scrut_cur {
+                                ho_args.push(ha.as_ref());
+                                scrut_cur = hf.as_ref();
+                            }
+                            ho_args.reverse();
+                            if let SExpr::Var(arg_var, arg_lvls, _) = scrut_cur {
+                                if arg_lvls.is_empty() {
+                                    if let Some((arg_ix, _)) = ctx.lookup(arg_var) {
+                                        let arg_lvl = ctx.lvl() - 1 - arg_ix;
+                                        if let Some(&(ih_lvl, rec_arity)) = rec.ih_map.get(&arg_lvl) {
+                                            if ho_args.len() == rec_arity {
+                                                // Verify all leading arguments `args[..target_pos]` match
+                                                // the fixed outer parameters (never silently drop them!).
+                                                let expected_leading: Vec<usize> = if is_explicit_at {
+                                                    rec.leading_params.iter().map(|(l, _)| *l).collect()
+                                                } else {
+                                                    rec.leading_params
+                                                        .iter()
+                                                        .filter(|(_, k)| *k == BinderKind::Explicit)
+                                                        .map(|(l, _)| *l)
+                                                        .collect()
+                                                };
+                                                for (arg_expr, param_lvl) in
+                                                    args[..target_pos].iter().zip(expected_leading)
+                                                {
+                                                    let param_ty = ctx.types[param_lvl].clone();
+                                                    let arg_t = self.check(ctx, arg_expr, &param_ty)?;
+                                                    let arg_v = nbe::eval(&self.env, &ctx.vals, &arg_t)
+                                                        .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
+                                                    let fixed_v = Val::var(param_lvl);
+                                                    let same = nbe::conv_typed(
+                                                        &self.env,
+                                                        ctx.lvl(),
+                                                        &ctx.types,
+                                                        &param_ty,
+                                                        &arg_v,
+                                                        &fixed_v,
+                                                    )
+                                                    .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
+                                                    if !same {
+                                                        return Err(ElabError::new(
+                                                            format!(
+                                                                "recursive call to `{}` must keep parameter `{}` before the recursive argument unchanged (got `{}`; move varying parameters after the recursive argument)",
+                                                                rec.fn_name,
+                                                                ctx.names[param_lvl],
+                                                                arg_t.pretty(&ctx.names)
+                                                            ),
+                                                            arg_expr.span(),
+                                                        ));
+                                                    }
+                                                }
+
+                                                let ih_ix = ctx.lvl() - 1 - ih_lvl;
+                                                let mut term = Term::var(ih_ix);
+                                                let mut cur_ty = ctx.types[ih_lvl].clone();
+                                                // First apply higher-order domain arguments `b₁ .. bᵣ`,
+                                                // then apply trailing arguments after `target_pos`!
+                                                for arg_expr in ho_args
+                                                    .into_iter()
+                                                    .chain(args[target_pos + 1..].iter().copied())
+                                                {
+                                                    let Val::Pi { dom, cod, .. } = cur_ty.as_ref() else {
+                                                        return Err(ElabError::new(
+                                                            "too many arguments in recursive call",
+                                                            *span,
+                                                        ));
+                                                    };
+                                                    let at = self.check(ctx, arg_expr, dom)?;
+                                                    let av = nbe::eval(&self.env, &ctx.vals, &at)
+                                                        .map_err(|e| ElabError::new(e.0, *span))?;
+                                                    term = Term::app(term, at);
+                                                    cur_ty = nbe::apply_closure(&self.env, cod, av)
+                                                        .map_err(|e| ElabError::new(e.0, *span))?;
+                                                }
+                                                return Ok((term, cur_ty));
+                                            }
+                                        }
                                     }
-                                    return Ok((term, cur_ty));
                                 }
                             }
+                        }
+                        if self.env.get(head_name).is_none() {
+                            return Err(ElabError::new(
+                                format!(
+                                    "invalid non-structural recursive call to `{}`: argument #{} must be a structurally smaller pattern variable (not shadowed)",
+                                    rec.fn_name,
+                                    target_pos + 1
+                                ),
+                                *span,
+                            ));
                         }
                     }
                 }
@@ -2951,16 +3049,40 @@ impl ElabState {
 
         // Special case: matching on a pair `⟨a, b⟩`
         if let Val::Sigma { fst, snd, .. } = scrut_ty.as_ref() {
-            if arms.len() == 1 {
-                if let SPattern::Pair(pa, pb) = &arms[0].pat {
+            if arms.len() != 1 {
+                return Err(ElabError::new(
+                    "`match` on a pair/Sigma type requires exactly one `⟨a, b⟩` arm",
+                    span,
+                ));
+            }
+            match &arms[0].pat {
+                SPattern::Pair(pa, pb) => {
                     let na = match pa.as_ref() {
                         SPattern::Var(s) => s.clone(),
-                        _ => "_".to_string(),
+                        SPattern::Wild => "_".to_string(),
+                        _ => {
+                            return Err(ElabError::new(
+                                "nested patterns inside `⟨a, b⟩` are not supported yet",
+                                arms[0].span,
+                            ))
+                        }
                     };
                     let nb = match pb.as_ref() {
                         SPattern::Var(s) => s.clone(),
-                        _ => "_".to_string(),
+                        SPattern::Wild => "_".to_string(),
+                        _ => {
+                            return Err(ElabError::new(
+                                "nested patterns inside `⟨a, b⟩` are not supported yet",
+                                arms[0].span,
+                            ))
+                        }
                     };
+                    if na != "_" && na == nb {
+                        return Err(ElabError::new(
+                            format!("duplicate pattern variable `{na}` in pair pattern"),
+                            arms[0].span,
+                        ));
+                    }
                     let fst_t = nbe::quote(&self.env, ctx.lvl(), fst)
                         .map_err(|e| ElabError::new(e.0, span))?;
                     let p1 = Rc::new(Term::Fst(scrut_t.clone()));
@@ -2978,6 +3100,12 @@ impl ElabState {
                     let lam = Term::lam(na, fst_t, Term::lam(nb, snd_t.shift(1, 0), body_t));
                     let p2 = Rc::new(Term::Snd(scrut_t));
                     return Ok((Term::apps(lam, [p1, p2]), res_ty));
+                }
+                _ => {
+                    return Err(ElabError::new(
+                        "`match` on a pair/Sigma type expects pattern `⟨a, b⟩`",
+                        arms[0].span,
+                    ));
                 }
             }
         }
@@ -3002,15 +3130,24 @@ impl ElabState {
             .get_inductive(ind_name)
             .ok_or_else(|| ElabError::new("inductive missing", span))?;
 
+        validate_match_arms(&ind, arms)?;
+
         let ret_ty_val = if let Some(exp) = expected {
             exp.clone()
         } else {
-            // Infer return type from first arm
+            // Infer return type from the arm matching the first constructor
             let saved = ctx.lvl();
-            let arm0 = arms
+            let ctor0 = ind
+                .ctors
                 .first()
-                .ok_or_else(|| ElabError::new("empty match expression", span))?;
-            let ctor0 = &ind.ctors[0];
+                .ok_or_else(|| ElabError::new("cannot infer result type for empty inductive match", span))?;
+            let arm0 = find_matching_arm(arms, ind_name, ctor0, 0)
+                .ok_or_else(|| {
+                    ElabError::new(
+                        format!("non-exhaustive match on `{ind_name}`: missing `{}`", ctor0.name),
+                        span,
+                    )
+                })?;
             let lmap: BTreeMap<String, Rc<Level>> = ind
                 .univ_params
                 .iter()
@@ -3299,6 +3436,126 @@ fn substitute_prev_fields(
         }
     }
     go(ty, 0, struct_name, levels, n_params, prev_field_names, n_prev)
+}
+
+fn find_ctor_by_pattern_name<'a>(
+    ind: &'a InductiveDecl,
+    pat_name: &str,
+) -> Option<(usize, &'a CtorDecl)> {
+    let prefix = format!("{}.", ind.name);
+    for (ci, ctor) in ind.ctors.iter().enumerate() {
+        let short_name = ctor.name.strip_prefix(&prefix).unwrap_or(&ctor.name);
+        if pat_name == ctor.name || pat_name == short_name {
+            return Some((ci, ctor));
+        }
+    }
+    None
+}
+
+/// Strictly validate match arms against `ind` so unsupported patterns (nested constructors,
+/// non-zero numeric literals, wrong arity, duplicate bindings, unknown constructors) are
+/// NEVER silently miscompiled or ignored!
+fn validate_match_arms(ind: &InductiveDecl, arms: &[SMatchArm]) -> Result<(), ElabError> {
+    for arm in arms {
+        match &arm.pat {
+            SPattern::Wild => {}
+            SPattern::NatLit(0) if ind.name == "Nat" => {}
+            SPattern::NatLit(n) => {
+                return Err(ElabError::new(
+                    format!(
+                        "unsupported numeric literal pattern `{n}` on `{}` (only `0` is supported in flat patterns on `Nat`; use `Nat.succ k` + nested `match`)",
+                        ind.name
+                    ),
+                    arm.span,
+                ));
+            }
+            SPattern::Var(name) => {
+                let Some((_, ctor)) = find_ctor_by_pattern_name(ind, name) else {
+                    return Err(ElabError::new(
+                        format!(
+                            "unknown constructor pattern `{name}` for inductive `{}` (use `_` for a wildcard arm)",
+                            ind.name
+                        ),
+                        arm.span,
+                    ));
+                };
+                if !ctor.fields.is_empty() {
+                    return Err(ElabError::new(
+                        format!(
+                            "constructor pattern `{}` expects {} argument(s), got 0",
+                            ctor.name,
+                            ctor.fields.len()
+                        ),
+                        arm.span,
+                    ));
+                }
+            }
+            SPattern::Ctor(name, subpats) => {
+                let Some((_, ctor)) = find_ctor_by_pattern_name(ind, name) else {
+                    return Err(ElabError::new(
+                        format!(
+                            "unknown constructor pattern `{name}` for inductive `{}`",
+                            ind.name
+                        ),
+                        arm.span,
+                    ));
+                };
+                if subpats.len() != ctor.fields.len() {
+                    return Err(ElabError::new(
+                        format!(
+                            "constructor pattern `{}` expects {} argument(s), got {}",
+                            ctor.name,
+                            ctor.fields.len(),
+                            subpats.len()
+                        ),
+                        arm.span,
+                    ));
+                }
+                let mut seen: HashSet<&str> = HashSet::new();
+                for sp in subpats {
+                    match sp {
+                        SPattern::Wild => {}
+                        SPattern::Var(v) => {
+                            if v != "_" && !seen.insert(v.as_str()) {
+                                return Err(ElabError::new(
+                                    format!(
+                                        "duplicate pattern variable `{v}` in constructor `{}`",
+                                        ctor.name
+                                    ),
+                                    arm.span,
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(ElabError::new(
+                                format!(
+                                    "nested pattern inside constructor `{}` is not supported yet (bind a variable and use a nested `match`)",
+                                    ctor.name
+                                ),
+                                arm.span,
+                            ));
+                        }
+                    }
+                }
+            }
+            SPattern::Pair(_, _) => {
+                return Err(ElabError::new(
+                    format!("pair pattern `⟨_, _⟩` cannot match inductive type `{}`", ind.name),
+                    arm.span,
+                ));
+            }
+            SPattern::QuotMk(_) => {
+                return Err(ElabError::new(
+                    format!(
+                        "quotient pattern `⟦_⟧` cannot match inductive type `{}` (use `lift` or `induction` on quotients)",
+                        ind.name
+                    ),
+                    arm.span,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn find_matching_arm<'a>(

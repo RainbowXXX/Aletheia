@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use crate::core::{DeclEntry, Environment, RecShape, Term};
 use crate::kernel::KernelError;
-use crate::level::{Level, Sort};
+use crate::level::{Level, LevelEq, Sort};
 
 /// De Bruijn level (0 = outermost variable in scope).
 pub type Lvl = usize;
@@ -1719,13 +1719,16 @@ fn eval_obs_eq_type(
 ) -> Result<Rc<Val>, KernelError> {
     fuel.tick()?;
     match (lhs.as_ref(), rhs.as_ref()) {
-        (Val::Sort(s1), Val::Sort(s2)) => {
-            if s1 == s2 {
-                Ok(Rc::new(Val::UnitS))
-            } else {
-                Ok(Rc::new(Val::EmptyS))
-            }
-        }
+        (Val::Sort(s1), Val::Sort(s2)) => match s1.decide_eq(s2) {
+            LevelEq::Equal => Ok(Rc::new(Val::UnitS)),
+            LevelEq::Disjoint => Ok(Rc::new(Val::EmptyS)),
+            LevelEq::Unknown => Ok(Val::neu(Neutral::ObsEq {
+                ty_sort: Sort::Type(Level::succ(level.clone())),
+                ty: Rc::new(Val::Sort(Sort::Type(level.clone()))),
+                lhs,
+                rhs,
+            })),
+        },
         (Val::UnitS, Val::UnitS) | (Val::EmptyS, Val::EmptyS) => Ok(Rc::new(Val::UnitS)),
         (
             Val::Pi {
@@ -1912,8 +1915,24 @@ fn eval_obs_eq_type(
                 params: p2,
             },
         ) => {
-            if n1 != n2 || ls1 != ls2 || p1.len() != p2.len() {
+            if n1 != n2 || ls1.len() != ls2.len() || p1.len() != p2.len() {
                 return Ok(Rc::new(Val::EmptyS));
+            }
+            let mut has_unknown_level = false;
+            for (l1, l2) in ls1.iter().zip(ls2.iter()) {
+                match Level::decide_eq(l1, l2) {
+                    LevelEq::Equal => {}
+                    LevelEq::Disjoint => return Ok(Rc::new(Val::EmptyS)),
+                    LevelEq::Unknown => has_unknown_level = true,
+                }
+            }
+            if has_unknown_level {
+                return Ok(Val::neu(Neutral::ObsEq {
+                    ty_sort: Sort::Type(Level::succ(level.clone())),
+                    ty: Rc::new(Val::Sort(Sort::Type(level.clone()))),
+                    lhs,
+                    rhs,
+                }));
             }
             if p1.is_empty() {
                 return Ok(Rc::new(Val::UnitS));

@@ -1,8 +1,11 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use aletheia::core::{CtorDecl, Environment, FieldDecl, InductiveDecl, ParamDecl, RecShape, Term};
 use aletheia::kernel::{self, LocalCtx};
-use aletheia::level::{Level, Sort};
+use aletheia::level::{Level, LevelEq, Sort};
 use aletheia::nbe::{self, Fuel, Neutral, Val};
 
 fn env_with_nat_and_bool() -> Environment {
@@ -895,4 +898,284 @@ fn whitebox_cast_poly_parameterless_inductive_level_guard() {
         ),
         "same-level cast on PUnit.{{0}} should reduce to PUnit.star.{{0}}"
     );
+}
+
+/// 15. P0 Regression (direct kernel): `Type 0 ~[Type (u+1)] Type u` MUST stay neutral (NOT `EmptyS`),
+///     blocking the axiom-free proof of `False` via universe instantiation `u := 0`!
+#[test]
+fn whitebox_p0_universe_poly_sort_obseq_blocks_false() {
+    let mut env = Environment::new();
+    let u = Level::param("u");
+    let u1 = Level::succ(u.clone());
+    let u2 = Level::succ(u1.clone());
+
+    // `Type 0 ~[Type (u+1)] Type u` MUST stay Neutral::ObsEq
+    let eq_ambig = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(u2.clone()),
+        ty: Term::sort(Sort::Type(u1.clone())),
+        lhs: Term::sort(Sort::type0()),
+        rhs: Term::sort(Sort::Type(u.clone())),
+    });
+    let eq_val = nbe::eval(&env, &[], &eq_ambig).unwrap();
+    assert!(
+        matches!(eq_val.as_ref(), Val::Neutral(n) if matches!(n.as_ref(), Neutral::ObsEq { .. })),
+        "Type 0 ~ Type u must stay Neutral::ObsEq, got {eq_val:?}"
+    );
+
+    // Direct kernel attempt: `theorem bad.{u} (h : Type 0 ~[Type (u+1)] Type u) : ⊥_s := h`
+    let bad_ty = Term::pi(
+        "h",
+        Sort::SProp,
+        Sort::SProp,
+        eq_ambig,
+        Rc::new(Term::EmptyS),
+    );
+    let bad_body = Term::lam(
+        "h",
+        Rc::new(Term::ObsEq {
+            ty_sort: Sort::Type(u2.clone()),
+            ty: Term::sort(Sort::Type(u1.clone())),
+            lhs: Term::sort(Sort::type0()),
+            rhs: Term::sort(Sort::Type(u.clone())),
+        }),
+        Term::var(0),
+    );
+    assert!(
+        kernel::add_def(
+            &mut env,
+            "bad".to_string(),
+            vec!["u".to_string()],
+            bad_ty,
+            bad_body,
+            true,
+            false,
+        )
+        .is_err(),
+        "P0 soundness bug: kernel MUST reject `bad.{{u}} : (Type 0 ~ Type u) -> False`"
+    );
+
+    // Meanwhile, provably disjoint levels (`Type u ~ Type (u+1)` and `Type 0 ~ Type (u+1)`) STILL reduce to EmptyS!
+    assert_eq!(Level::decide_eq(&u, &u1), LevelEq::Disjoint);
+    assert_eq!(Level::decide_eq(&Level::zero(), &u1), LevelEq::Disjoint);
+    assert_eq!(Level::decide_eq(&Level::zero(), &u), LevelEq::Unknown);
+    assert_eq!(Level::decide_eq(&u, &u), LevelEq::Equal);
+
+    let eq_disjoint = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(Level::succ(u2.clone())),
+        ty: Term::sort(Sort::Type(u2)),
+        lhs: Term::sort(Sort::Type(u)),
+        rhs: Term::sort(Sort::Type(u1)),
+    });
+    assert!(matches!(
+        nbe::eval(&env, &[], &eq_disjoint).unwrap().as_ref(),
+        Val::EmptyS
+    ));
+}
+
+/// 16. P0 Regression (direct kernel): `X.{u} ~[Type 0] X.{0}` MUST stay neutral (NOT `EmptyS`),
+///     blocking the polymorphic inductive proof of `False` via `u := 0`!
+#[test]
+fn whitebox_p0_universe_poly_ind_obseq_blocks_false() {
+    let mut env = Environment::new();
+    let x_ind = InductiveDecl {
+        name: "X".to_string(),
+        univ_params: vec!["u".to_string()],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![CtorDecl {
+            name: "X.mk".to_string(),
+            fields: vec![],
+        }],
+    };
+    kernel::add_inductive(&mut env, x_ind).expect("X.{u} should register");
+
+    let u = Level::param("u");
+    let x_u = Term::cnst("X", vec![u.clone()]);
+    let x_0 = Term::cnst("X", vec![Level::zero()]);
+    let x_u1 = Term::cnst("X", vec![Level::succ(u)]);
+
+    let eq_ambig = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(Level::one()),
+        ty: Term::sort(Sort::type0()),
+        lhs: x_u.clone(),
+        rhs: x_0,
+    });
+    let eq_val = nbe::eval(&env, &[], &eq_ambig).unwrap();
+    assert!(
+        matches!(eq_val.as_ref(), Val::Neutral(n) if matches!(n.as_ref(), Neutral::ObsEq { .. })),
+        "X.{{u}} ~ X.{{0}} must stay Neutral::ObsEq, got {eq_val:?}"
+    );
+
+    let bad_ty = Term::pi(
+        "h",
+        Sort::SProp,
+        Sort::SProp,
+        eq_ambig.clone(),
+        Rc::new(Term::EmptyS),
+    );
+    let bad_body = Term::lam("h", eq_ambig, Term::var(0));
+    assert!(
+        kernel::add_def(
+            &mut env,
+            "bad_ind".to_string(),
+            vec!["u".to_string()],
+            bad_ty,
+            bad_body,
+            true,
+            false,
+        )
+        .is_err(),
+        "P0 soundness bug: kernel MUST reject `bad_ind.{{u}} : (X.{{u}} ~ X.{{0}}) -> False`"
+    );
+
+    // Provably disjoint universe instantiation `X.{u} ~ X.{u+1}` still reduces to `EmptyS`!
+    let eq_disjoint = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(Level::one()),
+        ty: Term::sort(Sort::type0()),
+        lhs: x_u,
+        rhs: x_u1,
+    });
+    assert!(matches!(
+        nbe::eval(&env, &[], &eq_disjoint).unwrap().as_ref(),
+        Val::EmptyS
+    ));
+}
+
+/// 17. P2 Regression: `Level`'s `Hash` implementation MUST satisfy `a == b => hash(a) == hash(b)`.
+#[test]
+fn whitebox_level_hash_consistent_with_eq() {
+    fn hash_of(l: &Level) -> u64 {
+        let mut h = DefaultHasher::new();
+        l.hash(&mut h);
+        h.finish()
+    }
+
+    let u = Level::param("u");
+    let v = Level::param("v");
+    let u1 = Level::succ(u.clone());
+    let u3 = Level::succ(Level::succ(u1.clone()));
+
+    let pairs = vec![
+        (u1.clone(), Rc::new(Level::Max(Level::one(), u1.clone()))),
+        (u.clone(), Rc::new(Level::Max(Level::zero(), u.clone()))),
+        (u3.clone(), Rc::new(Level::Max(Level::from_usize(2), u3))),
+        (
+            Rc::new(Level::Max(u.clone(), v.clone())),
+            Rc::new(Level::Max(v, u)),
+        ),
+    ];
+    for (a, b) in pairs {
+        assert_eq!(a, b, "expected algebraic equality between {a:?} and {b:?}");
+        assert_eq!(
+            hash_of(&a),
+            hash_of(&b),
+            "Hash/Eq contract violated for {a:?} and {b:?}"
+        );
+    }
+}
+
+/// 18. Metatheoretic Property Test:
+///     Verify Universe Substitution Preservation (`Γ[σ] ⊢ t[σ] : T[σ]`) and
+///     Subject Reduction (`Γ ⊢ quote(eval(t)) : T`) across polymorphic terms and level substitutions!
+#[test]
+fn whitebox_metatheory_universe_substitution_and_subject_reduction() {
+    let env = env_with_nat_and_bool();
+    let u = Level::param("u");
+    let v = Level::param("v");
+    let nat = Term::cnst("Nat", vec![]);
+
+    // Polymorphic terms to test under all substitutions `(u, v) ∈ {0, 1, 2}²`:
+    // 1. Polymorphic identity: `λ (A : Type u) (x : A), x`
+    let poly_id_ty = Term::pi(
+        "A",
+        Sort::Type(Level::succ(u.clone())),
+        Sort::Type(u.clone()),
+        Term::sort(Sort::Type(u.clone())),
+        Term::pi("x", Sort::Type(u.clone()), Sort::Type(u.clone()), Term::var(0), Term::var(1)),
+    );
+    let poly_id = Term::lam(
+        "A",
+        Term::sort(Sort::Type(u.clone())),
+        Term::lam("x", Term::var(0), Term::var(0)),
+    );
+
+    // 2. Polymorphic cast_refl: `λ (A : Type u) (x : A), cast_refl A refl x`
+    let poly_cast_refl = Term::lam(
+        "A",
+        Term::sort(Sort::Type(u.clone())),
+        Term::lam(
+            "x",
+            Term::var(0),
+            Rc::new(Term::CastRefl {
+                level: u.clone(),
+                ty: Term::var(1),
+                eq: Rc::new(Term::Refl {
+                    ty_sort: Sort::Type(Level::succ(u.clone())),
+                    ty: Term::sort(Sort::Type(u.clone())),
+                    val: Term::var(1),
+                }),
+                val: Term::var(0),
+            }),
+        ),
+    );
+
+    // 3. Polymorphic Pi cast: `cast (Nat -> Nat) (Nat -> Nat) refl (fun n => Nat.succ n)` at level `max(u, v)`
+    let uv = Level::max(u.clone(), v.clone());
+    let fn_ty = Term::pi("_", Sort::Type(u.clone()), Sort::Type(v.clone()), nat.clone(), nat.clone());
+    let succ_fn = Term::lam("n", nat.clone(), Term::app(Term::cnst("Nat.succ", vec![]), Term::var(0)));
+    let poly_cast_fn = Rc::new(Term::Cast {
+        level: uv.clone(),
+        from: fn_ty.clone(),
+        to: fn_ty.clone(),
+        eq: Rc::new(Term::Refl {
+            ty_sort: Sort::Type(Level::succ(uv.clone())),
+            ty: Term::sort(Sort::Type(uv)),
+            val: fn_ty.clone(),
+        }),
+        val: succ_fn,
+    });
+
+    // 4. Polymorphic sort ObsEq reflexivity: `refl : Type u ~[Type (u+1)] Type u`
+    let poly_sort_refl = Rc::new(Term::Refl {
+        ty_sort: Sort::Type(Level::succ(Level::succ(u.clone()))),
+        ty: Term::sort(Sort::Type(Level::succ(u.clone()))),
+        val: Term::sort(Sort::Type(u.clone())),
+    });
+
+    let terms = vec![poly_id, poly_cast_refl, poly_cast_fn, poly_sort_refl];
+
+    for term in &terms {
+        // Check well-typedness & Subject Reduction polymorphically
+        let mut ctx = LocalCtx::new();
+        let ty_val = kernel::synth(&env, &mut ctx, term)
+            .expect("polymorphic term must typecheck");
+        let ty_term = nbe::quote(&env, 0, &ty_val).unwrap();
+        let nf = nbe::normalize(&env, term).unwrap();
+        let mut ctx_sr = LocalCtx::new();
+        kernel::check(&env, &mut ctx_sr, &nf, &ty_val)
+            .expect("Subject Reduction failed on polymorphic term");
+
+        // Check Universe Substitution Preservation & Subject Reduction for all (u, v) ∈ {0, 1, 2}²
+        for ui in 0..=2 {
+            for vi in 0..=2 {
+                let mut lmap = BTreeMap::new();
+                lmap.insert("u".to_string(), Level::from_usize(ui));
+                lmap.insert("v".to_string(), Level::from_usize(vi));
+
+                let inst_term = term.subst_levels(&lmap);
+                let inst_ty_term = ty_term.subst_levels(&lmap);
+                let inst_ty_val = nbe::eval(&env, &[], &inst_ty_term).unwrap();
+
+                let mut ctx_inst = LocalCtx::new();
+                kernel::check(&env, &mut ctx_inst, &inst_term, &inst_ty_val)
+                    .expect("Universe Substitution Lemma violated!");
+
+                let inst_nf = nbe::normalize(&env, &inst_term).unwrap();
+                let mut ctx_inst_sr = LocalCtx::new();
+                kernel::check(&env, &mut ctx_inst_sr, &inst_nf, &inst_ty_val)
+                    .expect("Subject Reduction violated after universe instantiation!");
+            }
+        }
+    }
+    let _ = poly_id_ty;
 }

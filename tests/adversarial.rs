@@ -303,3 +303,220 @@ fn test_example_05_wtypes_and_wellfounded() {
         elab.outputs
     );
 }
+
+// ==================== Audit Round 3 Regressions (P0/P1/P2) ====================
+
+#[test]
+fn adv_reject_p0_universe_poly_sort_false_surface() {
+    let mut elab = new_elab();
+    let src = r#"
+theorem bad.{u} (h : Type ~[Type u+1] Type u) : False := h
+theorem absurd : False := bad.{0} refl
+"#;
+    assert!(
+        elab.load_source(src, None).is_err(),
+        "P0 soundness bug: `Type ~ Type u -> False` MUST be rejected!"
+    );
+}
+
+#[test]
+fn adv_reject_p0_universe_poly_ind_false_surface() {
+    let mut elab = new_elab();
+    let src = r#"
+inductive X.{u} : Type where
+  | mk
+
+theorem bad.{u} (h : X.{u} ~[Type] X.{0}) : False := h
+theorem absurd : False := bad.{0} refl
+"#;
+    assert!(
+        elab.load_source(src, None).is_err(),
+        "P0 soundness bug: `X.{{u}} ~ X.{{0}} -> False` MUST be rejected!"
+    );
+}
+
+#[test]
+fn adv_reject_recursive_call_mutating_or_undefined_leading_arg() {
+    // 1. Mutating leading parameter `a` before recursive scrutinee `n`
+    let mut elab1 = new_elab();
+    let src1 = r#"
+import prelude
+
+def f (a n : Nat) : Nat :=
+  match n with
+  | 0 => a
+  | Nat.succ k => f (Nat.succ a) k
+"#;
+    assert!(
+        elab1.load_source(src1, None).is_err(),
+        "mutating parameter before recursive scrutinee must be rejected, not silently dropped"
+    );
+
+    // 2. Undefined identifier in leading argument before recursive scrutinee
+    let mut elab2 = new_elab();
+    let src2 = r#"
+import prelude
+
+def f (a n : Nat) : Nat :=
+  match n with
+  | 0 => a
+  | Nat.succ k => f missing k
+"#;
+    assert!(
+        elab2.load_source(src2, None).is_err(),
+        "undefined leading argument in recursive call must be rejected"
+    );
+
+    // 3. Keeping leading parameter unchanged (e.g. `f a k`) STILL works!
+    let mut elab3 = new_elab();
+    let src3 = r#"
+import prelude
+
+def add_right (a n : Nat) : Nat :=
+  match n with
+  | 0 => a
+  | Nat.succ k => Nat.succ (add_right a k)
+
+#eval add_right 3 4
+"#;
+    elab3
+        .load_source(src3, None)
+        .expect("fixed leading parameter in recursive call should succeed");
+    assert!(elab3.outputs.iter().any(|l| l == "#eval 7"));
+}
+
+#[test]
+fn adv_reject_recursive_call_shadowed_var() {
+    let mut elab = new_elab();
+    let src = r#"
+import prelude
+
+def f (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | Nat.succ k =>
+      Nat.succ ((fun (k : Nat) => f k) 0)
+"#;
+    assert!(
+        elab.load_source(src, None).is_err(),
+        "shadowed pattern variable `k` inside lambda must NOT be treated as structurally smaller"
+    );
+}
+
+#[test]
+fn adv_reject_unsupported_patterns_nested_nonzero_arity_dup() {
+    // Nested pattern `Nat.succ 0`
+    let mut e1 = new_elab();
+    assert!(
+        e1.load_source(
+            r#"
+import prelude
+def g (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | Nat.succ 0 => 1
+  | _ => 2
+"#,
+            None
+        )
+        .is_err(),
+        "nested constructor pattern `Nat.succ 0` must be rejected"
+    );
+
+    // Non-zero numeric literal pattern `1`
+    let mut e2 = new_elab();
+    assert!(
+        e2.load_source(
+            r#"
+import prelude
+def g (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | 1 => 1
+  | _ => 2
+"#,
+            None
+        )
+        .is_err(),
+        "non-zero literal pattern `1` must be rejected"
+    );
+
+    // Wrong arity `Nat.succ a b`
+    let mut e3 = new_elab();
+    assert!(
+        e3.load_source(
+            r#"
+import prelude
+def g (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | Nat.succ a b => a
+"#,
+            None
+        )
+        .is_err(),
+        "wrong constructor arity must be rejected"
+    );
+
+    // Duplicate binding variable `List.cons x x`
+    let mut e4 = new_elab();
+    assert!(
+        e4.load_source(
+            r#"
+import prelude
+def g (xs : List Nat) : Nat :=
+  match xs with
+  | List.nil => 0
+  | List.cons x x => x
+"#,
+            None
+        )
+        .is_err(),
+        "duplicate pattern variable must be rejected"
+    );
+
+    // Unknown constructor pattern
+    let mut e5 = new_elab();
+    assert!(
+        e5.load_source(
+            r#"
+import prelude
+def g (n : Nat) : Nat :=
+  match n with
+  | Bogus => 0
+  | _ => 1
+"#,
+            None
+        )
+        .is_err(),
+        "unknown constructor pattern must be rejected"
+    );
+}
+
+#[test]
+fn adv_load_file_failed_rolls_back_state() {
+    let mut tmp = std::env::temp_dir();
+    tmp.push(format!("aletheia_rollback_test_{}.ale", std::process::id()));
+    std::fs::write(
+        &tmp,
+        "inductive U : Type where\n  | mk\n\ntheorem impossible : False := missing\n",
+    )
+    .expect("should write temp test file");
+
+    let mut elab = new_elab();
+    let res1 = elab.load_file(&tmp);
+    assert!(res1.is_err(), "first load of broken file must fail");
+    assert!(
+        elab.env.get("U").is_none(),
+        "failed load_file must roll back partial declarations (`U` leaked!)"
+    );
+
+    let res2 = elab.load_file(&tmp);
+    assert!(
+        res2.is_err(),
+        "second load of broken file must STILL fail (not return Ok(()) from stale loaded_files!)"
+    );
+    assert!(elab.env.get("U").is_none());
+
+    let _ = std::fs::remove_file(&tmp);
+}

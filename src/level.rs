@@ -1,9 +1,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+/// Three-valued algebraic equality decision for universe levels / sorts across all assignments `Param -> Nat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelEq {
+    /// Identical under every non-negative assignment to universe parameters.
+    Equal,
+    /// Strictly distinct under every non-negative assignment to universe parameters.
+    Disjoint,
+    /// Depends on the concrete instantiation of universe parameters.
+    Unknown,
+}
+
 /// Universe level expressions: `0`, `u + 1`, `max u v`, or universe parameter `u`.
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug)]
 pub enum Level {
     Zero,
     Succ(Rc<Level>),
@@ -112,6 +124,33 @@ impl Level {
         true
     }
 
+    /// Canonical decomposition eliminating redundant constant terms:
+    /// `canonical_decompose(a) == canonical_decompose(b)` iff `a == b` under all `Param -> Nat` assignments.
+    pub fn canonical_decompose(&self) -> (usize, BTreeMap<String, usize>) {
+        let (c, params) = self.decompose();
+        let max_param_offset = params.values().copied().max().unwrap_or(0);
+        let effective_c = if params.is_empty() || c > max_param_offset {
+            c
+        } else {
+            0
+        };
+        (effective_c, params)
+    }
+
+    /// Sound three-valued equality decision under all `Param -> Nat` assignments:
+    /// - `Equal`: `self == other` for every assignment (`self <= other && other <= self`).
+    /// - `Disjoint`: `self != other` for every assignment (proven via `self + 1 <= other` or `other + 1 <= self`).
+    /// - `Unknown`: equality depends on how universe parameters are instantiated.
+    pub fn decide_eq(a: &Rc<Self>, b: &Rc<Self>) -> LevelEq {
+        if a == b {
+            return LevelEq::Equal;
+        }
+        if Self::succ(a.clone()).leq(b) || Self::succ(b.clone()).leq(a) {
+            return LevelEq::Disjoint;
+        }
+        LevelEq::Unknown
+    }
+
     pub fn subst(&self, env: &BTreeMap<String, Rc<Level>>) -> Rc<Self> {
         match self {
             Level::Zero => Self::zero(),
@@ -145,6 +184,14 @@ impl PartialEq for Level {
 }
 
 impl Eq for Level {}
+
+impl Hash for Level {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (c, params) = self.canonical_decompose();
+        c.hash(state);
+        params.hash(state);
+    }
+}
 
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -232,6 +279,15 @@ impl Sort {
             (Sort::Type(u), Sort::SProp) => Sort::Type(u.clone()),
             (Sort::SProp, Sort::Type(v)) => Sort::Type(v.clone()),
             (Sort::Type(u), Sort::Type(v)) => Sort::Type(Level::max(u.clone(), v.clone())),
+        }
+    }
+
+    /// Sound three-valued equality decision for sorts under all universe parameter assignments.
+    pub fn decide_eq(&self, other: &Sort) -> LevelEq {
+        match (self, other) {
+            (Sort::SProp, Sort::SProp) => LevelEq::Equal,
+            (Sort::SProp, Sort::Type(_)) | (Sort::Type(_), Sort::SProp) => LevelEq::Disjoint,
+            (Sort::Type(u), Sort::Type(v)) => Level::decide_eq(u, v),
         }
     }
 
