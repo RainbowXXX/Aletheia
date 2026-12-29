@@ -4,8 +4,9 @@ pub mod kernel;
 pub mod level;
 pub mod nbe;
 
-// Non-TCB frontend, ergonomics, pretty-printing, and tactics:
+// Non-TCB frontend, ergonomics, pretty-printing, export, and tactics:
 pub mod elab;
+pub mod export;
 pub mod lexer;
 pub mod nbe_helpers;
 pub mod parser;

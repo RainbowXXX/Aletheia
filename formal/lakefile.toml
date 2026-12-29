@@ -1,0 +1,10 @@
+name = "aletheia_formal"
+version = "0.1.0"
+defaultTargets = ["aletheia-check"]
+
+[[lean_lib]]
+name = "Aletheia"
+
+[[lean_exe]]
+name = "aletheia-check"
+root = "Main"

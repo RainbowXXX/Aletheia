@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use aletheia::elab::ElabState;
+use aletheia::export;
 
 fn print_usage() {
     println!(
@@ -10,7 +11,10 @@ fn print_usage() {
 Aletheia (Ἀλήθεια) v0.1.0 — Observational Dependent Type Theory Proof Language
 
 Usage:
-  aletheia check <file.ale>    Parse, elaborate, and kernel-verify a file
+  aletheia check <file.ale> [--export <out.alecore>]
+                               Parse, elaborate, kernel-verify, and optionally export core terms
+  aletheia export <file.ale> <out.alecore>
+                               Verify a file and export its core environment to `.alecore`
   aletheia repl                Start an interactive theorem-proving REPL
   aletheia help                Show this help message"
     );
@@ -33,7 +37,7 @@ fn new_elab_with_default_paths() -> ElabState {
     elab
 }
 
-fn cmd_check(path: &Path) {
+fn cmd_check(path: &Path, export_path: Option<&Path>) {
     let mut elab = new_elab_with_default_paths();
     if let Err(err) = elab.load_file(path) {
         eprintln!("✗ Verification failed in `{}`:\n  {err}", path.display());
@@ -47,6 +51,13 @@ fn cmd_check(path: &Path) {
         path.display(),
         elab.env.len()
     );
+    if let Some(out_path) = export_path {
+        if let Err(err) = export::export_env_to_file(&elab.env, out_path) {
+            eprintln!("✗ Export failed: {err}");
+            process::exit(1);
+        }
+        println!("✓ Exported core environment to `{}`", out_path.display());
+    }
 }
 
 fn cmd_repl() {
@@ -148,16 +159,36 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("check") => {
-            if let Some(file) = args.get(2) {
-                cmd_check(Path::new(file));
-            } else {
-                eprintln!("Missing file path. Usage: aletheia check <file.ale>");
+            let Some(file) = args.get(2) else {
+                eprintln!("Missing file path. Usage: aletheia check <file.ale> [--export <out.alecore>]");
+                process::exit(1);
+            };
+            let export_path = match args.get(3).map(|s| s.as_str()) {
+                None => None,
+                Some("--export") => match args.get(4) {
+                    Some(out) => Some(Path::new(out.as_str())),
+                    None => {
+                        eprintln!("Missing output path after `--export`.");
+                        process::exit(1);
+                    }
+                },
+                Some(other) => {
+                    eprintln!("Unknown option `{other}`. Usage: aletheia check <file.ale> [--export <out.alecore>]");
+                    process::exit(1);
+                }
+            };
+            cmd_check(Path::new(file), export_path);
+        }
+        Some("export") => match (args.get(2), args.get(3)) {
+            (Some(file), Some(out)) => cmd_check(Path::new(file), Some(Path::new(out))),
+            _ => {
+                eprintln!("Usage: aletheia export <file.ale> <out.alecore>");
                 process::exit(1);
             }
-        }
+        },
         Some("repl") => cmd_repl(),
         Some("help") | Some("--help") | Some("-h") => print_usage(),
-        Some(file) if file.ends_with(".ale") => cmd_check(Path::new(file)),
+        Some(file) if file.ends_with(".ale") => cmd_check(Path::new(file), None),
         _ => print_usage(),
     }
 }

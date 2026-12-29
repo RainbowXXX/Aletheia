@@ -1,4 +1,5 @@
 /target
+/formal/.lake
 Cargo.lock
 *.swp
 .DS_Store
