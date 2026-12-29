@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::core::{DeclEntry, Environment, InductiveDecl, RecShape, Term};
 use crate::level::{Level, Sort};
-use crate::nbe::{self, Closure, Val};
+use crate::nbe::{self, Closure, Fuel, Val, DEFAULT_FUEL};
 
-/// Kernel error (represents a soundness or typechecking rejection).
+/// Kernel error (represents a soundness, fuel, or typechecking rejection).
 #[derive(Clone, Debug)]
 pub struct KernelError(pub String);
 
@@ -17,8 +17,8 @@ impl std::fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
-/// Local context for bidirectional kernel typechecking.
-#[derive(Clone, Default)]
+/// Local context for bidirectional kernel typechecking (carries a shared `Fuel` budget).
+#[derive(Clone)]
 pub struct LocalCtx {
     /// Names of bound variables (outermost first, indexed by de Bruijn level).
     pub names: Vec<String>,
@@ -26,11 +26,28 @@ pub struct LocalCtx {
     pub types: Vec<Rc<Val>>,
     /// Semantic values of bound variables (`Val::var(lvl)`).
     pub vals: Vec<Rc<Val>>,
+    /// Deterministic fuel budget threaded through all NbE & conversion checks.
+    pub fuel: Fuel,
+}
+
+impl Default for LocalCtx {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LocalCtx {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_fuel(DEFAULT_FUEL)
+    }
+
+    pub fn with_fuel(limit: usize) -> Self {
+        Self {
+            names: Vec::new(),
+            types: Vec::new(),
+            vals: Vec::new(),
+            fuel: Fuel::new(limit),
+        }
     }
 
     pub fn lvl(&self) -> usize {
@@ -51,6 +68,14 @@ impl LocalCtx {
     }
 }
 
+/// Format a semantic `Val` cleanly for error messages (never panics even if fuel is low).
+fn fmt_val(genv: &Environment, lvl: usize, names: &[String], v: &Val) -> String {
+    match nbe::quote(genv, lvl, v) {
+        Ok(t) => t.pretty(names),
+        Err(_) => "<unquotable value>".to_string(),
+    }
+}
+
 /// Check that `term` is a valid type and return its `Sort`.
 pub fn check_type(
     genv: &Environment,
@@ -63,13 +88,14 @@ pub fn check_type(
         _ => Err(KernelError(format!(
             "expected a type (Sort), but `{}` has type `{}`",
             term.pretty(&ctx.names),
-            nbe::quote(genv, ctx.lvl(), &ty).pretty(&ctx.names)
+            fmt_val(genv, ctx.lvl(), &ctx.names, &ty)
         ))),
     }
 }
 
 /// Bidirectional type synthesis in the trusted kernel.
 pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<Val>, KernelError> {
+    ctx.fuel.tick()?;
     match term {
         Term::Var(ix) => {
             if *ix < ctx.types.len() {
@@ -113,7 +139,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                 .zip(levels.iter().cloned())
                 .collect();
             let inst_ty = ty.subst_levels(&lmap);
-            Ok(nbe::eval(genv, &[], &inst_ty))
+            nbe::eval_with_fuel(genv, &[], &inst_ty, &mut ctx.fuel)
         }
 
         Term::Sort(s) => Ok(Rc::new(Val::Sort(s.sort_of()))),
@@ -131,7 +157,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                     "Pi domain sort mismatch: expected <= {dom_sort}, got {actual_ds}"
                 )));
             }
-            let dom_v = nbe::eval(genv, &ctx.vals, dom);
+            let dom_v = nbe::eval_with_fuel(genv, &ctx.vals, dom, &mut ctx.fuel)?;
             ctx.push(name.clone(), dom_v);
             let actual_cs = check_type(genv, ctx, cod)?;
             ctx.pop();
@@ -145,10 +171,10 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
 
         Term::Lam { name, dom, body } => {
             let dom_sort = check_type(genv, ctx, dom)?;
-            let dom_v = nbe::eval(genv, &ctx.vals, dom);
+            let dom_v = nbe::eval_with_fuel(genv, &ctx.vals, dom, &mut ctx.fuel)?;
             ctx.push(name.clone(), dom_v.clone());
             let body_ty = synth(genv, ctx, body)?;
-            let body_ty_term = nbe::quote(genv, ctx.lvl(), &body_ty);
+            let body_ty_term = nbe::quote_with_fuel(genv, ctx.lvl(), &body_ty, &mut ctx.fuel)?;
             let cod_sort = check_type(genv, ctx, &body_ty_term)?;
             ctx.pop();
             Ok(Rc::new(Val::Pi {
@@ -165,14 +191,14 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             match f_ty.as_ref() {
                 Val::Pi { dom, cod, .. } => {
                     check(genv, ctx, a, dom)?;
-                    let a_v = nbe::eval(genv, &ctx.vals, a);
-                    Ok(nbe::apply_closure(genv, cod, a_v))
+                    let a_v = nbe::eval_with_fuel(genv, &ctx.vals, a, &mut ctx.fuel)?;
+                    nbe::apply_closure_with_fuel(genv, cod, a_v, &mut ctx.fuel)
                 }
                 _ => Err(KernelError(format!(
                     "expected function type in application `{} {}`, got `{}`",
                     f.pretty(&ctx.names),
                     a.pretty(&ctx.names),
-                    nbe::quote(genv, ctx.lvl(), &f_ty).pretty(&ctx.names)
+                    fmt_val(genv, ctx.lvl(), &ctx.names, &f_ty)
                 ))),
             }
         }
@@ -190,7 +216,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                     "Sigma fst sort mismatch: expected <= {fst_sort}, got {actual_fs}"
                 )));
             }
-            let fst_v = nbe::eval(genv, &ctx.vals, fst);
+            let fst_v = nbe::eval_with_fuel(genv, &ctx.vals, fst, &mut ctx.fuel)?;
             ctx.push(name.clone(), fst_v);
             let actual_ss = check_type(genv, ctx, snd)?;
             ctx.pop();
@@ -204,7 +230,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
 
         Term::Pair { fst, snd, sigma_ty } => {
             let _ = check_type(genv, ctx, sigma_ty)?;
-            let sig_v = nbe::eval(genv, &ctx.vals, sigma_ty);
+            let sig_v = nbe::eval_with_fuel(genv, &ctx.vals, sigma_ty, &mut ctx.fuel)?;
             match sig_v.as_ref() {
                 Val::Sigma {
                     fst: a_ty,
@@ -212,8 +238,8 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                     ..
                 } => {
                     check(genv, ctx, fst, a_ty)?;
-                    let fst_v = nbe::eval(genv, &ctx.vals, fst);
-                    let b_ty = nbe::apply_closure(genv, b_cl, fst_v);
+                    let fst_v = nbe::eval_with_fuel(genv, &ctx.vals, fst, &mut ctx.fuel)?;
+                    let b_ty = nbe::apply_closure_with_fuel(genv, b_cl, fst_v, &mut ctx.fuel)?;
                     check(genv, ctx, snd, &b_ty)?;
                     Ok(sig_v)
                 }
@@ -227,7 +253,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                 Val::Sigma { fst, .. } => Ok(fst.clone()),
                 _ => Err(KernelError(format!(
                     "expected Sigma type for `.1`, got `{}`",
-                    nbe::quote(genv, ctx.lvl(), &p_ty).pretty(&ctx.names)
+                    fmt_val(genv, ctx.lvl(), &ctx.names, &p_ty)
                 ))),
             }
         }
@@ -236,13 +262,13 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             let p_ty = synth(genv, ctx, p)?;
             match p_ty.as_ref() {
                 Val::Sigma { snd, .. } => {
-                    let p_v = nbe::eval(genv, &ctx.vals, p);
-                    let p1 = nbe::proj_fst(p_v);
-                    Ok(nbe::apply_closure(genv, snd, p1))
+                    let p_v = nbe::eval_with_fuel(genv, &ctx.vals, p, &mut ctx.fuel)?;
+                    let p1 = nbe::proj_fst(p_v)?;
+                    nbe::apply_closure_with_fuel(genv, snd, p1, &mut ctx.fuel)
                 }
                 _ => Err(KernelError(format!(
                     "expected Sigma type for `.2`, got `{}`",
-                    nbe::quote(genv, ctx.lvl(), &p_ty).pretty(&ctx.names)
+                    fmt_val(genv, ctx.lvl(), &ctx.names, &p_ty)
                 ))),
             }
         }
@@ -253,7 +279,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
         Term::Exfalso { target_ty, proof } => {
             let _ = check_type(genv, ctx, target_ty)?;
             check(genv, ctx, proof, &Val::EmptyS)?;
-            Ok(nbe::eval(genv, &ctx.vals, target_ty))
+            nbe::eval_with_fuel(genv, &ctx.vals, target_ty, &mut ctx.fuel)
         }
 
         Term::ObsEq {
@@ -268,7 +294,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                     "ObsEq type sort mismatch: expected <= {ty_sort}, got {actual_s}"
                 )));
             }
-            let ty_v = nbe::eval(genv, &ctx.vals, ty);
+            let ty_v = nbe::eval_with_fuel(genv, &ctx.vals, ty, &mut ctx.fuel)?;
             check(genv, ctx, lhs, &ty_v)?;
             check(genv, ctx, rhs, &ty_v)?;
             Ok(Rc::new(Val::Sort(Sort::SProp)))
@@ -281,10 +307,10 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
                     "Refl type sort mismatch: expected <= {ty_sort}, got {actual_s}"
                 )));
             }
-            let ty_v = nbe::eval(genv, &ctx.vals, ty);
+            let ty_v = nbe::eval_with_fuel(genv, &ctx.vals, ty, &mut ctx.fuel)?;
             check(genv, ctx, val, &ty_v)?;
-            let val_v = nbe::eval(genv, &ctx.vals, val);
-            Ok(nbe::eval_obs_eq(genv, ty_sort, ty_v, val_v.clone(), val_v))
+            let val_v = nbe::eval_with_fuel(genv, &ctx.vals, val, &mut ctx.fuel)?;
+            nbe::eval_obs_eq_with_fuel(genv, ty_sort, ty_v, val_v.clone(), val_v, &mut ctx.fuel)
         }
 
         Term::SubstS {
@@ -295,35 +321,7 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             rhs,
             eq,
             proof,
-        } => {
-            let actual_s = check_type(genv, ctx, ty)?;
-            if !actual_s.leq(ty_sort) {
-                return Err(KernelError("SubstS type sort mismatch".to_string()));
-            }
-            let ty_v = nbe::eval(genv, &ctx.vals, ty);
-            check(genv, ctx, lhs, &ty_v)?;
-            check(genv, ctx, rhs, &ty_v)?;
-
-            let motive_ty = Val::Pi {
-                name: "_".to_string(),
-                dom_sort: ty_sort.clone(),
-                cod_sort: Sort::type0(),
-                dom: ty_v.clone(),
-                cod: Closure::Const(Rc::new(Val::Sort(Sort::SProp))),
-            };
-            check(genv, ctx, motive, &motive_ty)?;
-
-            let lhs_v = nbe::eval(genv, &ctx.vals, lhs);
-            let rhs_v = nbe::eval(genv, &ctx.vals, rhs);
-            let eq_ty = nbe::eval_obs_eq(genv, ty_sort, ty_v, lhs_v.clone(), rhs_v.clone());
-            check(genv, ctx, eq, &eq_ty)?;
-
-            let motive_v = nbe::eval(genv, &ctx.vals, motive);
-            let p_lhs = nbe::apply(genv, motive_v.clone(), lhs_v);
-            check(genv, ctx, proof, &p_lhs)?;
-
-            Ok(nbe::apply(genv, motive_v, rhs_v))
-        }
+        } => synth_subst_s(genv, ctx, ty_sort, ty, motive, lhs, rhs, eq, proof),
 
         Term::Cast {
             level,
@@ -331,55 +329,14 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             to,
             eq,
             val,
-        } => {
-            let sort_u = Sort::Type(level.clone());
-            let from_s = check_type(genv, ctx, from)?;
-            let to_s = check_type(genv, ctx, to)?;
-            if !from_s.leq(&sort_u) || !to_s.leq(&sort_u) {
-                return Err(KernelError(format!(
-                    "Cast types must inhabit <= {sort_u}, got {from_s} and {to_s}"
-                )));
-            }
-            let from_v = nbe::eval(genv, &ctx.vals, from);
-            let to_v = nbe::eval(genv, &ctx.vals, to);
-            let eq_ty = nbe::eval_obs_eq(
-                genv,
-                &Sort::Type(Level::succ(level.clone())),
-                Rc::new(Val::Sort(sort_u)),
-                from_v.clone(),
-                to_v.clone(),
-            );
-            check(genv, ctx, eq, &eq_ty)?;
-            check(genv, ctx, val, &from_v)?;
-            Ok(to_v)
-        }
+        } => synth_cast(genv, ctx, level, from, to, eq, val),
 
         Term::CastRefl {
             level,
             ty,
             eq,
             val,
-        } => {
-            let sort_u = Sort::Type(level.clone());
-            let ty_s = check_type(genv, ctx, ty)?;
-            if !ty_s.leq(&sort_u) {
-                return Err(KernelError("CastRefl type sort mismatch".to_string()));
-            }
-            let ty_v = nbe::eval(genv, &ctx.vals, ty);
-            let eq_ty = nbe::eval_obs_eq(
-                genv,
-                &Sort::Type(Level::succ(level.clone())),
-                Rc::new(Val::Sort(sort_u.clone())),
-                ty_v.clone(),
-                ty_v.clone(),
-            );
-            check(genv, ctx, eq, &eq_ty)?;
-            check(genv, ctx, val, &ty_v)?;
-            let eq_v = nbe::eval(genv, &ctx.vals, eq);
-            let val_v = nbe::eval(genv, &ctx.vals, val);
-            let casted = nbe::eval_cast(genv, level, ty_v.clone(), ty_v.clone(), eq_v, val_v.clone());
-            Ok(nbe::eval_obs_eq(genv, &sort_u, ty_v, casted, val_v))
-        }
+        } => synth_cast_refl(genv, ctx, level, ty, eq, val),
 
         Term::Quot {
             level,
@@ -418,55 +375,19 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             on_mk,
             resp,
             scrut,
-        } => {
-            let (ty_v, rel_v, equiv_v) = check_quot_parts(genv, ctx, level, ty, rel, equiv)?;
-            let quot_ty = Rc::new(Val::Quot {
-                level: level.clone(),
-                ty: ty_v.clone(),
-                rel: rel_v.clone(),
-                equiv: equiv_v.clone(),
-            });
-
-            // motive : Quot A R → Sort(motive_sort)
-            let motive_ty = Val::Pi {
-                name: "_".to_string(),
-                dom_sort: Sort::Type(level.clone()),
-                cod_sort: motive_sort.sort_of(),
-                dom: quot_ty.clone(),
-                cod: Closure::Const(Rc::new(Val::Sort(motive_sort.clone()))),
-            };
-            check(genv, ctx, motive, &motive_ty)?;
-            let motive_v = nbe::eval(genv, &ctx.vals, motive);
-
-            // on_mk : Π (a : A), motive ⟦a⟧
-            let quot_mk_term = Rc::new(Term::QuotMk {
-                level: level.clone(),
-                ty: ty.shift(1, 0),
-                rel: rel.shift(1, 0),
-                equiv: equiv.shift(1, 0),
-                val: Term::var(0),
-            });
-            let on_mk_cod = Term::app(motive.shift(1, 0), quot_mk_term);
-            let on_mk_ty = Val::Pi {
-                name: "a".to_string(),
-                dom_sort: Sort::Type(level.clone()),
-                cod_sort: motive_sort.clone(),
-                dom: ty_v.clone(),
-                cod: Closure::Term(ctx.vals.clone(), on_mk_cod),
-            };
-            check(genv, ctx, on_mk, &on_mk_ty)?;
-
-            // resp : ∀ (a b : A) (r : R a b), transport motive r (on_mk a) ~[motive ⟦b⟧] on_mk b
-            // Note: when motive_sort == SProp, `resp` is trivially satisfied (any two proofs in motive ⟦b⟧ are ~),
-            // and when motive is non-dependent `B : Type v`, `cast B B _ (on_mk a)` reduces to `on_mk a`!
-            let resp_ty_term = build_quot_resp_type(level, ty, rel, equiv, motive_sort, motive, on_mk);
-            let resp_ty_val = nbe::eval(genv, &ctx.vals, &resp_ty_term);
-            check(genv, ctx, resp, &resp_ty_val)?;
-
-            check(genv, ctx, scrut, &quot_ty)?;
-            let scrut_v = nbe::eval(genv, &ctx.vals, scrut);
-            Ok(nbe::apply(genv, motive_v, scrut_v))
-        }
+        } => synth_quot_rec(
+            genv,
+            ctx,
+            level,
+            ty,
+            rel,
+            equiv,
+            motive_sort,
+            motive,
+            on_mk,
+            resp,
+            scrut,
+        ),
 
         Term::IndRec {
             ind_name,
@@ -476,83 +397,293 @@ pub fn synth(genv: &Environment, ctx: &mut LocalCtx, term: &Term) -> Result<Rc<V
             motive,
             branches,
             scrut,
-        } => {
-            let ind = genv
-                .get_inductive(ind_name)
-                .ok_or_else(|| KernelError(format!("unknown inductive `{ind_name}`")))?;
-
-            if ind.univ_params.len() != levels.len() {
-                return Err(KernelError(format!(
-                    "IndRec `{ind_name}` universe arity mismatch"
-                )));
-            }
-            if ind.params.len() != params.len() {
-                return Err(KernelError(format!(
-                    "IndRec `{ind_name}` parameter arity mismatch"
-                )));
-            }
-            if ind.ctors.len() != branches.len() {
-                return Err(KernelError(format!(
-                    "IndRec `{ind_name}` expects {} branches, got {}",
-                    ind.ctors.len(),
-                    branches.len()
-                )));
-            }
-
-            let lmap: BTreeMap<String, Rc<Level>> = ind
-                .univ_params
-                .iter()
-                .cloned()
-                .zip(levels.iter().cloned())
-                .collect();
-            let ind_sort = ind.sort.subst(&lmap);
-
-            // SOUNDNESS RULE: `SProp` inductives may ONLY eliminate into `Type` if they have 0 constructors (Empty)!
-            if ind_sort.is_sprop() && !motive_sort.is_sprop() && !ind.ctors.is_empty() {
-                return Err(KernelError(format!(
-                    "cannot eliminate SProp inductive `{ind_name}` into computational sort `{motive_sort}`"
-                )));
-            }
-
-            // Check params against inductive parameter telescope
-            let mut param_vals = Vec::with_capacity(params.len());
-            for (i, p_decl) in ind.params.iter().enumerate() {
-                let expected_ty = nbe::eval(genv, &param_vals, &p_decl.ty.subst_levels(&lmap));
-                check(genv, ctx, &params[i], &expected_ty)?;
-                param_vals.push(nbe::eval(genv, &ctx.vals, &params[i]));
-            }
-
-            let ind_val = Rc::new(Val::Ind {
-                name: ind_name.clone(),
-                levels: levels.clone(),
-                params: param_vals,
-            });
-
-            // Check motive : Ind params → Sort(motive_sort)
-            let motive_ty = Val::Pi {
-                name: "_".to_string(),
-                dom_sort: ind_sort,
-                cod_sort: motive_sort.sort_of(),
-                dom: ind_val.clone(),
-                cod: Closure::Const(Rc::new(Val::Sort(motive_sort.clone()))),
-            };
-            check(genv, ctx, motive, &motive_ty)?;
-            let motive_v = nbe::eval(genv, &ctx.vals, motive);
-
-            // Check each constructor branch
-            for (ci, branch) in branches.iter().enumerate() {
-                let branch_ty_term =
-                    Environment::ind_branch_type(&ind, levels, params, motive_sort, motive, ci);
-                let branch_ty_val = nbe::eval(genv, &ctx.vals, &branch_ty_term);
-                check(genv, ctx, branch, &branch_ty_val)?;
-            }
-
-            // Check scrutinee
-            check(genv, ctx, scrut, &ind_val)?;
-            let scrut_v = nbe::eval(genv, &ctx.vals, scrut);
-            Ok(nbe::apply(genv, motive_v, scrut_v))
-        }
+        } => synth_ind_rec(
+            genv,
+            ctx,
+            ind_name,
+            levels,
+            motive_sort,
+            params,
+            motive,
+            branches,
+            scrut,
+        ),
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn synth_subst_s(
+    genv: &Environment,
+    ctx: &mut LocalCtx,
+    ty_sort: &Sort,
+    ty: &Term,
+    motive: &Term,
+    lhs: &Term,
+    rhs: &Term,
+    eq: &Term,
+    proof: &Term,
+) -> Result<Rc<Val>, KernelError> {
+    let actual_s = check_type(genv, ctx, ty)?;
+    if !actual_s.leq(ty_sort) {
+        return Err(KernelError("SubstS type sort mismatch".to_string()));
+    }
+    let ty_v = nbe::eval_with_fuel(genv, &ctx.vals, ty, &mut ctx.fuel)?;
+    check(genv, ctx, lhs, &ty_v)?;
+    check(genv, ctx, rhs, &ty_v)?;
+
+    let motive_ty = Val::Pi {
+        name: "_".to_string(),
+        dom_sort: ty_sort.clone(),
+        cod_sort: Sort::type0(),
+        dom: ty_v.clone(),
+        cod: Closure::Const(Rc::new(Val::Sort(Sort::SProp))),
+    };
+    check(genv, ctx, motive, &motive_ty)?;
+
+    let lhs_v = nbe::eval_with_fuel(genv, &ctx.vals, lhs, &mut ctx.fuel)?;
+    let rhs_v = nbe::eval_with_fuel(genv, &ctx.vals, rhs, &mut ctx.fuel)?;
+    let eq_ty = nbe::eval_obs_eq_with_fuel(
+        genv,
+        ty_sort,
+        ty_v,
+        lhs_v.clone(),
+        rhs_v.clone(),
+        &mut ctx.fuel,
+    )?;
+    check(genv, ctx, eq, &eq_ty)?;
+
+    let motive_v = nbe::eval_with_fuel(genv, &ctx.vals, motive, &mut ctx.fuel)?;
+    let p_lhs = nbe::apply_with_fuel(genv, motive_v.clone(), lhs_v, &mut ctx.fuel)?;
+    check(genv, ctx, proof, &p_lhs)?;
+
+    nbe::apply_with_fuel(genv, motive_v, rhs_v, &mut ctx.fuel)
+}
+
+#[inline(never)]
+fn synth_cast(
+    genv: &Environment,
+    ctx: &mut LocalCtx,
+    level: &Rc<Level>,
+    from: &Term,
+    to: &Term,
+    eq: &Term,
+    val: &Term,
+) -> Result<Rc<Val>, KernelError> {
+    let sort_u = Sort::Type(level.clone());
+    let from_s = check_type(genv, ctx, from)?;
+    let to_s = check_type(genv, ctx, to)?;
+    if !from_s.leq(&sort_u) || !to_s.leq(&sort_u) {
+        return Err(KernelError(format!(
+            "Cast types must inhabit <= {sort_u}, got {from_s} and {to_s}"
+        )));
+    }
+    let from_v = nbe::eval_with_fuel(genv, &ctx.vals, from, &mut ctx.fuel)?;
+    let to_v = nbe::eval_with_fuel(genv, &ctx.vals, to, &mut ctx.fuel)?;
+    let eq_ty = nbe::eval_obs_eq_with_fuel(
+        genv,
+        &Sort::Type(Level::succ(level.clone())),
+        Rc::new(Val::Sort(sort_u)),
+        from_v.clone(),
+        to_v.clone(),
+        &mut ctx.fuel,
+    )?;
+    check(genv, ctx, eq, &eq_ty)?;
+    check(genv, ctx, val, &from_v)?;
+    Ok(to_v)
+}
+
+#[inline(never)]
+fn synth_cast_refl(
+    genv: &Environment,
+    ctx: &mut LocalCtx,
+    level: &Rc<Level>,
+    ty: &Term,
+    eq: &Term,
+    val: &Term,
+) -> Result<Rc<Val>, KernelError> {
+    let sort_u = Sort::Type(level.clone());
+    let ty_s = check_type(genv, ctx, ty)?;
+    if !ty_s.leq(&sort_u) {
+        return Err(KernelError("CastRefl type sort mismatch".to_string()));
+    }
+    let ty_v = nbe::eval_with_fuel(genv, &ctx.vals, ty, &mut ctx.fuel)?;
+    let eq_ty = nbe::eval_obs_eq_with_fuel(
+        genv,
+        &Sort::Type(Level::succ(level.clone())),
+        Rc::new(Val::Sort(sort_u.clone())),
+        ty_v.clone(),
+        ty_v.clone(),
+        &mut ctx.fuel,
+    )?;
+    check(genv, ctx, eq, &eq_ty)?;
+    check(genv, ctx, val, &ty_v)?;
+    let eq_v = nbe::eval_with_fuel(genv, &ctx.vals, eq, &mut ctx.fuel)?;
+    let val_v = nbe::eval_with_fuel(genv, &ctx.vals, val, &mut ctx.fuel)?;
+    let casted = nbe::eval_cast_with_fuel(
+        genv,
+        level,
+        ty_v.clone(),
+        ty_v.clone(),
+        eq_v,
+        val_v.clone(),
+        &mut ctx.fuel,
+    )?;
+    nbe::eval_obs_eq_with_fuel(genv, &sort_u, ty_v, casted, val_v, &mut ctx.fuel)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn synth_quot_rec(
+    genv: &Environment,
+    ctx: &mut LocalCtx,
+    level: &Rc<Level>,
+    ty: &Term,
+    rel: &Term,
+    equiv: &Term,
+    motive_sort: &Sort,
+    motive: &Term,
+    on_mk: &Term,
+    resp: &Term,
+    scrut: &Term,
+) -> Result<Rc<Val>, KernelError> {
+    let (ty_v, rel_v, equiv_v) = check_quot_parts(genv, ctx, level, ty, rel, equiv)?;
+    let quot_ty = Rc::new(Val::Quot {
+        level: level.clone(),
+        ty: ty_v.clone(),
+        rel: rel_v.clone(),
+        equiv: equiv_v.clone(),
+    });
+
+    let motive_ty = Val::Pi {
+        name: "_".to_string(),
+        dom_sort: Sort::Type(level.clone()),
+        cod_sort: motive_sort.sort_of(),
+        dom: quot_ty.clone(),
+        cod: Closure::Const(Rc::new(Val::Sort(motive_sort.clone()))),
+    };
+    check(genv, ctx, motive, &motive_ty)?;
+    let motive_v = nbe::eval_with_fuel(genv, &ctx.vals, motive, &mut ctx.fuel)?;
+
+    let quot_mk_term = Rc::new(Term::QuotMk {
+        level: level.clone(),
+        ty: ty.shift(1, 0),
+        rel: rel.shift(1, 0),
+        equiv: equiv.shift(1, 0),
+        val: Term::var(0),
+    });
+    let on_mk_cod = Term::app(motive.shift(1, 0), quot_mk_term);
+    let on_mk_ty = Val::Pi {
+        name: "a".to_string(),
+        dom_sort: Sort::Type(level.clone()),
+        cod_sort: motive_sort.clone(),
+        dom: ty_v.clone(),
+        cod: Closure::Term(ctx.vals.clone(), on_mk_cod),
+    };
+    check(genv, ctx, on_mk, &on_mk_ty)?;
+
+    let resp_ty_term = build_quot_resp_type(level, ty, rel, equiv, motive_sort, motive, on_mk);
+    let resp_ty_val = nbe::eval_with_fuel(genv, &ctx.vals, &resp_ty_term, &mut ctx.fuel)?;
+    check(genv, ctx, resp, &resp_ty_val)?;
+
+    check(genv, ctx, scrut, &quot_ty)?;
+    let scrut_v = nbe::eval_with_fuel(genv, &ctx.vals, scrut, &mut ctx.fuel)?;
+    nbe::apply_with_fuel(genv, motive_v, scrut_v, &mut ctx.fuel)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn synth_ind_rec(
+    genv: &Environment,
+    ctx: &mut LocalCtx,
+    ind_name: &str,
+    levels: &[Rc<Level>],
+    motive_sort: &Sort,
+    params: &[Rc<Term>],
+    motive: &Rc<Term>,
+    branches: &[Rc<Term>],
+    scrut: &Term,
+) -> Result<Rc<Val>, KernelError> {
+    let ind = genv
+        .get_inductive(ind_name)
+        .ok_or_else(|| KernelError(format!("unknown inductive `{ind_name}`")))?;
+
+    if ind.univ_params.len() != levels.len() {
+        return Err(KernelError(format!(
+            "IndRec `{ind_name}` universe arity mismatch"
+        )));
+    }
+    if ind.params.len() != params.len() {
+        return Err(KernelError(format!(
+            "IndRec `{ind_name}` parameter arity mismatch"
+        )));
+    }
+    if ind.ctors.len() != branches.len() {
+        return Err(KernelError(format!(
+            "IndRec `{ind_name}` expects {} branches, got {}",
+            ind.ctors.len(),
+            branches.len()
+        )));
+    }
+
+    let lmap: BTreeMap<String, Rc<Level>> = ind
+        .univ_params
+        .iter()
+        .cloned()
+        .zip(levels.iter().cloned())
+        .collect();
+    let ind_sort = ind.sort.subst(&lmap);
+
+    if ind_sort.is_sprop() && !motive_sort.is_sprop() && !ind.ctors.is_empty() {
+        return Err(KernelError(format!(
+            "cannot eliminate SProp inductive `{ind_name}` into computational sort `{motive_sort}`"
+        )));
+    }
+
+    let mut param_vals = Vec::with_capacity(params.len());
+    for (i, p_decl) in ind.params.iter().enumerate() {
+        let expected_ty = nbe::eval_with_fuel(
+            genv,
+            &param_vals,
+            &p_decl.ty.subst_levels(&lmap),
+            &mut ctx.fuel,
+        )?;
+        check(genv, ctx, &params[i], &expected_ty)?;
+        param_vals.push(nbe::eval_with_fuel(
+            genv,
+            &ctx.vals,
+            &params[i],
+            &mut ctx.fuel,
+        )?);
+    }
+
+    let ind_val = Rc::new(Val::Ind {
+        name: ind_name.to_string(),
+        levels: levels.to_vec(),
+        params: param_vals,
+    });
+
+    let motive_ty = Val::Pi {
+        name: "_".to_string(),
+        dom_sort: ind_sort,
+        cod_sort: motive_sort.sort_of(),
+        dom: ind_val.clone(),
+        cod: Closure::Const(Rc::new(Val::Sort(motive_sort.clone()))),
+    };
+    check(genv, ctx, motive, &motive_ty)?;
+    let motive_v = nbe::eval_with_fuel(genv, &ctx.vals, motive, &mut ctx.fuel)?;
+
+    for (ci, branch) in branches.iter().enumerate() {
+        let branch_ty_term =
+            Environment::ind_branch_type(&ind, levels, params, motive_sort, motive, ci);
+        let branch_ty_val =
+            nbe::eval_with_fuel(genv, &ctx.vals, &branch_ty_term, &mut ctx.fuel)?;
+        check(genv, ctx, branch, &branch_ty_val)?;
+    }
+
+    check(genv, ctx, scrut, &ind_val)?;
+    let scrut_v = nbe::eval_with_fuel(genv, &ctx.vals, scrut, &mut ctx.fuel)?;
+    nbe::apply_with_fuel(genv, motive_v, scrut_v, &mut ctx.fuel)
 }
 
 /// Bidirectional checking `Γ ⊢ term ⇐ expected`.
@@ -563,14 +694,15 @@ pub fn check(
     expected: &Val,
 ) -> Result<(), KernelError> {
     let inferred = synth(genv, ctx, term)?;
-    if nbe::conv_subtype(genv, ctx.lvl(), &ctx.types, &inferred, expected) {
+    if nbe::conv_subtype_with_fuel(genv, ctx.lvl(), &ctx.types, &inferred, expected, &mut ctx.fuel)?
+    {
         Ok(())
     } else {
         Err(KernelError(format!(
             "type mismatch for `{}`:\n  expected: {}\n  inferred: {}",
             term.pretty(&ctx.names),
-            nbe::quote(genv, ctx.lvl(), expected).pretty(&ctx.names),
-            nbe::quote(genv, ctx.lvl(), &inferred).pretty(&ctx.names)
+            fmt_val(genv, ctx.lvl(), &ctx.names, expected),
+            fmt_val(genv, ctx.lvl(), &ctx.names, &inferred)
         )))
     }
 }
@@ -591,9 +723,8 @@ fn check_quot_parts(
             "Quot base type must inhabit <= {sort_u}, got {actual_s}"
         )));
     }
-    let ty_v = nbe::eval(genv, &ctx.vals, ty);
+    let ty_v = nbe::eval_with_fuel(genv, &ctx.vals, ty, &mut ctx.fuel)?;
 
-    // rel : A → A → SProp
     let rel_ty = Val::Pi {
         name: "_".to_string(),
         dom_sort: sort_u.clone(),
@@ -608,13 +739,12 @@ fn check_quot_parts(
         })),
     };
     check(genv, ctx, rel, &rel_ty)?;
-    let rel_v = nbe::eval(genv, &ctx.vals, rel);
+    let rel_v = nbe::eval_with_fuel(genv, &ctx.vals, rel, &mut ctx.fuel)?;
 
-    // equiv : IsEquivRel A R = (∀ x, R x x) ∧ (∀ x y, R x y → R y x) ∧ (∀ x y z, R x y → R y z → R x z)
     let equiv_ty_term = build_is_equiv_rel_type(level, ty, rel);
-    let equiv_ty_val = nbe::eval(genv, &ctx.vals, &equiv_ty_term);
+    let equiv_ty_val = nbe::eval_with_fuel(genv, &ctx.vals, &equiv_ty_term, &mut ctx.fuel)?;
     check(genv, ctx, equiv, &equiv_ty_val)?;
-    let equiv_v = nbe::eval(genv, &ctx.vals, equiv);
+    let equiv_v = nbe::eval_with_fuel(genv, &ctx.vals, equiv, &mut ctx.fuel)?;
 
     Ok((ty_v, rel_v, equiv_v))
 }
@@ -827,8 +957,8 @@ pub fn build_quot_resp_type(
 fn check_unique_univ_params(
     decl_name: &str,
     univ_params: &[String],
-) -> Result<HashSet<String>, KernelError> {
-    let mut allowed = HashSet::with_capacity(univ_params.len());
+) -> Result<BTreeSet<String>, KernelError> {
+    let mut allowed = BTreeSet::new();
     for p in univ_params {
         if !allowed.insert(p.clone()) {
             return Err(KernelError(format!(
@@ -842,7 +972,7 @@ fn check_unique_univ_params(
 /// Validate that every `Level::Param` in `term` is declared in `allowed`.
 fn check_term_univ_scope(
     decl_name: &str,
-    allowed: &HashSet<String>,
+    allowed: &BTreeSet<String>,
     term: &Term,
 ) -> Result<(), KernelError> {
     let mut used = Vec::new();
@@ -860,7 +990,7 @@ fn check_term_univ_scope(
 /// Validate that every `Level::Param` in `sort` is declared in `allowed`.
 fn check_sort_univ_scope(
     decl_name: &str,
-    allowed: &HashSet<String>,
+    allowed: &BTreeSet<String>,
     sort: &Sort,
 ) -> Result<(), KernelError> {
     let mut used = Vec::new();
@@ -875,7 +1005,7 @@ fn check_sort_univ_scope(
     Ok(())
 }
 
-/// Verify and register a `def` or `theorem` in the kernel environment.
+/// Verify and register a `def` or `theorem` in the kernel environment using the default fuel budget.
 #[allow(clippy::too_many_arguments)]
 pub fn add_def(
     genv: &mut Environment,
@@ -886,6 +1016,30 @@ pub fn add_def(
     is_theorem: bool,
     marked_noncomputable: bool,
 ) -> Result<(), KernelError> {
+    add_def_with_fuel(
+        genv,
+        name,
+        univ_params,
+        ty,
+        body,
+        is_theorem,
+        marked_noncomputable,
+        DEFAULT_FUEL,
+    )
+}
+
+/// Verify and register a `def` or `theorem` with an explicit fuel limit.
+#[allow(clippy::too_many_arguments)]
+pub fn add_def_with_fuel(
+    genv: &mut Environment,
+    name: String,
+    univ_params: Vec<String>,
+    ty: Rc<Term>,
+    body: Rc<Term>,
+    is_theorem: bool,
+    marked_noncomputable: bool,
+    fuel_limit: usize,
+) -> Result<(), KernelError> {
     if genv.get(&name).is_some() {
         return Err(KernelError(format!(
             "cannot redefine existing declaration `{name}`"
@@ -895,14 +1049,14 @@ pub fn add_def(
     check_term_univ_scope(&name, &allowed_univs, &ty)?;
     check_term_univ_scope(&name, &allowed_univs, &body)?;
 
-    let mut ctx = LocalCtx::new();
+    let mut ctx = LocalCtx::with_fuel(fuel_limit);
     let ty_sort = check_type(genv, &mut ctx, &ty)?;
     if is_theorem && !ty_sort.is_sprop() {
         return Err(KernelError(format!(
             "theorem `{name}` must have type in SProp, got `{ty_sort}`"
         )));
     }
-    let ty_val = nbe::eval(genv, &[], &ty);
+    let ty_val = nbe::eval_with_fuel(genv, &[], &ty, &mut ctx.fuel)?;
     check(genv, &mut ctx, &body, &ty_val)?;
 
     // Track `noncomputable` taint: computational definitions referencing `noncomputable` axioms/defs
@@ -973,7 +1127,7 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
     check_sort_univ_scope(&ind.name, &allowed_univs, &ind.sort)?;
 
     // Check constructor name uniqueness & no collision with existing environment
-    let mut seen_ctors = HashSet::new();
+    let mut seen_ctors = BTreeSet::new();
     for ctor in &ind.ctors {
         if ctor.name == ind.name
             || !seen_ctors.insert(ctor.name.clone())
@@ -998,7 +1152,7 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
                 ind.name, p.name
             )));
         }
-        let pv = nbe::eval(genv, &ctx.vals, &p.ty);
+        let pv = nbe::eval_with_fuel(genv, &ctx.vals, &p.ty, &mut ctx.fuel)?;
         ctx.push(p.name.clone(), pv);
     }
 
@@ -1050,7 +1204,7 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
                     }
                 }
             }
-            let fv = nbe::eval(&check_env, &ctx.vals, &f.ty);
+            let fv = nbe::eval_with_fuel(&check_env, &ctx.vals, &f.ty, &mut ctx.fuel)?;
             ctx.push(f.name.clone(), fv);
         }
         while ctx.lvl() > saved_len {

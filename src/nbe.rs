@@ -2,10 +2,41 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::core::{DeclEntry, Environment, RecShape, Term};
+use crate::kernel::KernelError;
 use crate::level::{Level, Sort};
 
 /// De Bruijn level (0 = outermost variable in scope).
 pub type Lvl = usize;
+
+/// Default step budget for NbE evaluation, quotation, and conversion checking.
+pub const DEFAULT_FUEL: usize = 10_000_000;
+
+/// Explicit fuel counter preventing DoS and enabling trivial well-founded termination proofs.
+#[derive(Clone, Debug)]
+pub struct Fuel {
+    pub remaining: usize,
+}
+
+impl Fuel {
+    pub fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    pub fn default_budget() -> Self {
+        Self {
+            remaining: DEFAULT_FUEL,
+        }
+    }
+
+    #[inline]
+    pub fn tick(&mut self) -> Result<(), KernelError> {
+        if self.remaining == 0 {
+            return Err(KernelError("evaluation fuel exhausted".to_string()));
+        }
+        self.remaining -= 1;
+        Ok(())
+    }
+}
 
 /// Semantic closures for NbE.
 #[derive(Clone, Debug)]
@@ -146,8 +177,7 @@ pub enum Closure {
         eq: Rc<Val>,
         fun: Rc<Val>,
     },
-    /// Higher-order induction hypothesis closure for `RecShape::Rec(doms)` (`W`-types, Brouwer ordinals, etc.):
-    /// Collects `remaining_doms` arguments, applies `field_fn` to them, then invokes `eval_ind_rec`.
+    /// Higher-order induction hypothesis closure for `RecShape::Rec(doms)` (`W`-types, Brouwer ordinals, etc.).
     IndRecIH {
         ind_name: String,
         levels: Vec<Rc<Level>>,
@@ -156,7 +186,6 @@ pub enum Closure {
         motive: Rc<Val>,
         branches: Vec<Rc<Val>>,
         field_fn: Rc<Val>,
-        /// Remaining domain types `(name, term)` evaluated in `dom_env`!
         remaining_doms: Vec<(String, Rc<Term>)>,
         dom_env: Vec<Rc<Val>>,
     },
@@ -336,41 +365,157 @@ impl Val {
     }
 }
 
+// ==================== Convenience Default-Fuel Wrappers ====================
+
+pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Result<Rc<Val>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    eval_with_fuel(genv, venv, term, &mut fuel)
+}
+
+pub fn apply(genv: &Environment, f: Rc<Val>, a: Rc<Val>) -> Result<Rc<Val>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    apply_with_fuel(genv, f, a, &mut fuel)
+}
+
+pub fn apply_closure(
+    genv: &Environment,
+    cl: &Closure,
+    arg: Rc<Val>,
+) -> Result<Rc<Val>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    apply_closure_with_fuel(genv, cl, arg, &mut fuel)
+}
+
+pub fn eval_obs_eq(
+    genv: &Environment,
+    ty_sort: &Sort,
+    ty: Rc<Val>,
+    lhs: Rc<Val>,
+    rhs: Rc<Val>,
+) -> Result<Rc<Val>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    eval_obs_eq_with_fuel(genv, ty_sort, ty, lhs, rhs, &mut fuel)
+}
+
+pub fn eval_cast(
+    genv: &Environment,
+    level: &Rc<Level>,
+    from: Rc<Val>,
+    to: Rc<Val>,
+    eq: Rc<Val>,
+    val: Rc<Val>,
+) -> Result<Rc<Val>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    eval_cast_with_fuel(genv, level, from, to, eq, val, &mut fuel)
+}
+
+pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Result<Rc<Term>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    quote_with_fuel(genv, lvl, val, &mut fuel)
+}
+
+pub fn is_sprop_type(
+    genv: &Environment,
+    var_types: &[Rc<Val>],
+    ty: &Val,
+) -> Result<bool, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    is_sprop_type_with_fuel(genv, var_types, ty, &mut fuel)
+}
+
+pub fn conv_typed(
+    genv: &Environment,
+    lvl: Lvl,
+    var_types: &[Rc<Val>],
+    ty: &Val,
+    v1: &Val,
+    v2: &Val,
+) -> Result<bool, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    conv_typed_with_fuel(genv, lvl, var_types, ty, v1, v2, &mut fuel)
+}
+
+pub fn conv_subtype(
+    genv: &Environment,
+    lvl: Lvl,
+    var_types: &[Rc<Val>],
+    v1: &Val,
+    v2: &Val,
+) -> Result<bool, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    conv_subtype_with_fuel(genv, lvl, var_types, v1, v2, &mut fuel)
+}
+
+pub fn conv_val(
+    genv: &Environment,
+    lvl: Lvl,
+    var_types: &[Rc<Val>],
+    v1: &Val,
+    v2: &Val,
+    allow_cumul: bool,
+) -> Result<bool, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    conv_val_with_fuel(genv, lvl, var_types, v1, v2, allow_cumul, &mut fuel)
+}
+
+pub fn normalize(genv: &Environment, term: &Term) -> Result<Rc<Term>, KernelError> {
+    let mut fuel = Fuel::default_budget();
+    normalize_with_fuel(genv, term, &mut fuel)
+}
+
+pub fn normalize_with_fuel(
+    genv: &Environment,
+    term: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Term>, KernelError> {
+    let val = eval_with_fuel(genv, &[], term, fuel)?;
+    quote_with_fuel(genv, 0, &val, fuel)
+}
+
+// ==================== Fuel-Bounded, Panic-Free NbE Evaluator ====================
+
 /// Evaluate a core `Term` in `venv` (de Bruijn level order: index 0 = last element of `venv`).
-pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
+pub fn eval_with_fuel(
+    genv: &Environment,
+    venv: &[Rc<Val>],
+    term: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match term {
         Term::Var(ix) => {
-            assert!(
-                *ix < venv.len(),
-                "NbE eval: de Bruijn index #{ix} out of scope (env len {})",
-                venv.len()
-            );
-            venv[venv.len() - 1 - *ix].clone()
+            if *ix >= venv.len() {
+                return Err(KernelError(format!(
+                    "NbE eval: de Bruijn index #{ix} out of scope (env len {})",
+                    venv.len()
+                )));
+            }
+            Ok(venv[venv.len() - 1 - *ix].clone())
         }
-        Term::Const(name, levels) => eval_const(genv, name, levels),
-        Term::Sort(s) => Rc::new(Val::Sort(s.clone())),
+        Term::Const(name, levels) => eval_const(genv, name, levels, fuel),
+        Term::Sort(s) => Ok(Rc::new(Val::Sort(s.clone()))),
         Term::Pi {
             name,
             dom_sort,
             cod_sort,
             dom,
             cod,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: name.clone(),
             dom_sort: dom_sort.clone(),
             cod_sort: cod_sort.clone(),
-            dom: eval(genv, venv, dom),
+            dom: eval_with_fuel(genv, venv, dom, fuel)?,
             cod: Closure::Term(venv.to_vec(), cod.clone()),
-        }),
-        Term::Lam { name, dom, body } => Rc::new(Val::Lam {
+        })),
+        Term::Lam { name, dom, body } => Ok(Rc::new(Val::Lam {
             name: name.clone(),
-            dom: eval(genv, venv, dom),
+            dom: eval_with_fuel(genv, venv, dom, fuel)?,
             body: Closure::Term(venv.to_vec(), body.clone()),
-        }),
+        })),
         Term::App(f, a) => {
-            let fv = eval(genv, venv, f);
-            let av = eval(genv, venv, a);
-            apply(genv, fv, av)
+            let fv = eval_with_fuel(genv, venv, f, fuel)?;
+            let av = eval_with_fuel(genv, venv, a, fuel)?;
+            apply_with_fuel(genv, fv, av, fuel)
         }
         Term::Sigma {
             name,
@@ -378,49 +523,49 @@ pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
             snd_sort,
             fst,
             snd,
-        } => Rc::new(Val::Sigma {
+        } => Ok(Rc::new(Val::Sigma {
             name: name.clone(),
             fst_sort: fst_sort.clone(),
             snd_sort: snd_sort.clone(),
-            fst: eval(genv, venv, fst),
+            fst: eval_with_fuel(genv, venv, fst, fuel)?,
             snd: Closure::Term(venv.to_vec(), snd.clone()),
-        }),
-        Term::Pair { fst, snd, sigma_ty } => Rc::new(Val::Pair {
-            fst: eval(genv, venv, fst),
-            snd: eval(genv, venv, snd),
-            sigma_ty: eval(genv, venv, sigma_ty),
-        }),
+        })),
+        Term::Pair { fst, snd, sigma_ty } => Ok(Rc::new(Val::Pair {
+            fst: eval_with_fuel(genv, venv, fst, fuel)?,
+            snd: eval_with_fuel(genv, venv, snd, fuel)?,
+            sigma_ty: eval_with_fuel(genv, venv, sigma_ty, fuel)?,
+        })),
         Term::Fst(p) => {
-            let pv = eval(genv, venv, p);
+            let pv = eval_with_fuel(genv, venv, p, fuel)?;
             proj_fst(pv)
         }
         Term::Snd(p) => {
-            let pv = eval(genv, venv, p);
+            let pv = eval_with_fuel(genv, venv, p, fuel)?;
             proj_snd(pv)
         }
-        Term::UnitS => Rc::new(Val::UnitS),
-        Term::TtS => Rc::new(Val::TtS),
-        Term::EmptyS => Rc::new(Val::EmptyS),
-        Term::Exfalso { target_ty, proof } => Val::neu(Neutral::Exfalso {
-            target_ty: eval(genv, venv, target_ty),
-            proof: eval(genv, venv, proof),
-        }),
+        Term::UnitS => Ok(Rc::new(Val::UnitS)),
+        Term::TtS => Ok(Rc::new(Val::TtS)),
+        Term::EmptyS => Ok(Rc::new(Val::EmptyS)),
+        Term::Exfalso { target_ty, proof } => Ok(Val::neu(Neutral::Exfalso {
+            target_ty: eval_with_fuel(genv, venv, target_ty, fuel)?,
+            proof: eval_with_fuel(genv, venv, proof, fuel)?,
+        })),
         Term::ObsEq {
             ty_sort,
             ty,
             lhs,
             rhs,
         } => {
-            let ty_v = eval(genv, venv, ty);
-            let lhs_v = eval(genv, venv, lhs);
-            let rhs_v = eval(genv, venv, rhs);
-            eval_obs_eq(genv, ty_sort, ty_v, lhs_v, rhs_v)
+            let ty_v = eval_with_fuel(genv, venv, ty, fuel)?;
+            let lhs_v = eval_with_fuel(genv, venv, lhs, fuel)?;
+            let rhs_v = eval_with_fuel(genv, venv, rhs, fuel)?;
+            eval_obs_eq_with_fuel(genv, ty_sort, ty_v, lhs_v, rhs_v, fuel)
         }
-        Term::Refl { ty_sort, ty, val } => Val::neu(Neutral::Refl {
+        Term::Refl { ty_sort, ty, val } => Ok(Val::neu(Neutral::Refl {
             ty_sort: ty_sort.clone(),
-            ty: eval(genv, venv, ty),
-            val: eval(genv, venv, val),
-        }),
+            ty: eval_with_fuel(genv, venv, ty, fuel)?,
+            val: eval_with_fuel(genv, venv, val, fuel)?,
+        })),
         Term::SubstS {
             ty_sort,
             ty,
@@ -429,63 +574,49 @@ pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
             rhs,
             eq,
             proof,
-        } => Val::neu(Neutral::SubstS {
-            ty_sort: ty_sort.clone(),
-            ty: eval(genv, venv, ty),
-            motive: eval(genv, venv, motive),
-            lhs: eval(genv, venv, lhs),
-            rhs: eval(genv, venv, rhs),
-            eq: eval(genv, venv, eq),
-            proof: eval(genv, venv, proof),
-        }),
+        } => eval_subst_s_term(genv, venv, ty_sort, ty, motive, lhs, rhs, eq, proof, fuel),
         Term::Cast {
             level,
             from,
             to,
             eq,
             val,
-        } => {
-            let from_v = eval(genv, venv, from);
-            let to_v = eval(genv, venv, to);
-            let eq_v = eval(genv, venv, eq);
-            let val_v = eval(genv, venv, val);
-            eval_cast(genv, level, from_v, to_v, eq_v, val_v)
-        }
+        } => eval_cast_term(genv, venv, level, from, to, eq, val, fuel),
         Term::CastRefl {
             level,
             ty,
             eq,
             val,
-        } => Val::neu(Neutral::CastRefl {
+        } => Ok(Val::neu(Neutral::CastRefl {
             level: level.clone(),
-            ty: eval(genv, venv, ty),
-            eq: eval(genv, venv, eq),
-            val: eval(genv, venv, val),
-        }),
+            ty: eval_with_fuel(genv, venv, ty, fuel)?,
+            eq: eval_with_fuel(genv, venv, eq, fuel)?,
+            val: eval_with_fuel(genv, venv, val, fuel)?,
+        })),
         Term::Quot {
             level,
             ty,
             rel,
             equiv,
-        } => Rc::new(Val::Quot {
+        } => Ok(Rc::new(Val::Quot {
             level: level.clone(),
-            ty: eval(genv, venv, ty),
-            rel: eval(genv, venv, rel),
-            equiv: eval(genv, venv, equiv),
-        }),
+            ty: eval_with_fuel(genv, venv, ty, fuel)?,
+            rel: eval_with_fuel(genv, venv, rel, fuel)?,
+            equiv: eval_with_fuel(genv, venv, equiv, fuel)?,
+        })),
         Term::QuotMk {
             level,
             ty,
             rel,
             equiv,
             val,
-        } => Rc::new(Val::QuotMk {
+        } => Ok(Rc::new(Val::QuotMk {
             level: level.clone(),
-            ty: eval(genv, venv, ty),
-            rel: eval(genv, venv, rel),
-            equiv: eval(genv, venv, equiv),
-            val: eval(genv, venv, val),
-        }),
+            ty: eval_with_fuel(genv, venv, ty, fuel)?,
+            rel: eval_with_fuel(genv, venv, rel, fuel)?,
+            equiv: eval_with_fuel(genv, venv, equiv, fuel)?,
+            val: eval_with_fuel(genv, venv, val, fuel)?,
+        })),
         Term::QuotRec {
             level,
             ty,
@@ -496,27 +627,20 @@ pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
             on_mk,
             resp,
             scrut,
-        } => {
-            let ty_v = eval(genv, venv, ty);
-            let rel_v = eval(genv, venv, rel);
-            let equiv_v = eval(genv, venv, equiv);
-            let motive_v = eval(genv, venv, motive);
-            let on_mk_v = eval(genv, venv, on_mk);
-            let resp_v = eval(genv, venv, resp);
-            let scrut_v = eval(genv, venv, scrut);
-            eval_quot_rec(
-                genv,
-                level,
-                ty_v,
-                rel_v,
-                equiv_v,
-                motive_sort,
-                motive_v,
-                on_mk_v,
-                resp_v,
-                scrut_v,
-            )
-        }
+        } => eval_quot_rec_term(
+            genv,
+            venv,
+            level,
+            ty,
+            rel,
+            equiv,
+            motive_sort,
+            motive,
+            on_mk,
+            resp,
+            scrut,
+            fuel,
+        ),
         Term::IndRec {
             ind_name,
             levels,
@@ -525,26 +649,146 @@ pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
             motive,
             branches,
             scrut,
-        } => {
-            let param_vs: Vec<Rc<Val>> = params.iter().map(|p| eval(genv, venv, p)).collect();
-            let motive_v = eval(genv, venv, motive);
-            let branch_vs: Vec<Rc<Val>> = branches.iter().map(|b| eval(genv, venv, b)).collect();
-            let scrut_v = eval(genv, venv, scrut);
-            eval_ind_rec(
-                genv,
-                ind_name,
-                levels,
-                motive_sort,
-                param_vs,
-                motive_v,
-                branch_vs,
-                scrut_v,
-            )
-        }
+        } => eval_ind_rec_term(
+            genv,
+            venv,
+            ind_name,
+            levels,
+            motive_sort,
+            params,
+            motive,
+            branches,
+            scrut,
+            fuel,
+        ),
     }
 }
 
-fn eval_const(genv: &Environment, name: &str, levels: &[Rc<Level>]) -> Rc<Val> {
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_subst_s_term(
+    genv: &Environment,
+    venv: &[Rc<Val>],
+    ty_sort: &Sort,
+    ty: &Term,
+    motive: &Term,
+    lhs: &Term,
+    rhs: &Term,
+    eq: &Term,
+    proof: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    Ok(Val::neu(Neutral::SubstS {
+        ty_sort: ty_sort.clone(),
+        ty: eval_with_fuel(genv, venv, ty, fuel)?,
+        motive: eval_with_fuel(genv, venv, motive, fuel)?,
+        lhs: eval_with_fuel(genv, venv, lhs, fuel)?,
+        rhs: eval_with_fuel(genv, venv, rhs, fuel)?,
+        eq: eval_with_fuel(genv, venv, eq, fuel)?,
+        proof: eval_with_fuel(genv, venv, proof, fuel)?,
+    }))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_cast_term(
+    genv: &Environment,
+    venv: &[Rc<Val>],
+    level: &Rc<Level>,
+    from: &Term,
+    to: &Term,
+    eq: &Term,
+    val: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    let from_v = eval_with_fuel(genv, venv, from, fuel)?;
+    let to_v = eval_with_fuel(genv, venv, to, fuel)?;
+    let eq_v = eval_with_fuel(genv, venv, eq, fuel)?;
+    let val_v = eval_with_fuel(genv, venv, val, fuel)?;
+    eval_cast_with_fuel(genv, level, from_v, to_v, eq_v, val_v, fuel)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_quot_rec_term(
+    genv: &Environment,
+    venv: &[Rc<Val>],
+    level: &Rc<Level>,
+    ty: &Term,
+    rel: &Term,
+    equiv: &Term,
+    motive_sort: &Sort,
+    motive: &Term,
+    on_mk: &Term,
+    resp: &Term,
+    scrut: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    let ty_v = eval_with_fuel(genv, venv, ty, fuel)?;
+    let rel_v = eval_with_fuel(genv, venv, rel, fuel)?;
+    let equiv_v = eval_with_fuel(genv, venv, equiv, fuel)?;
+    let motive_v = eval_with_fuel(genv, venv, motive, fuel)?;
+    let on_mk_v = eval_with_fuel(genv, venv, on_mk, fuel)?;
+    let resp_v = eval_with_fuel(genv, venv, resp, fuel)?;
+    let scrut_v = eval_with_fuel(genv, venv, scrut, fuel)?;
+    eval_quot_rec(
+        genv,
+        level,
+        ty_v,
+        rel_v,
+        equiv_v,
+        motive_sort,
+        motive_v,
+        on_mk_v,
+        resp_v,
+        scrut_v,
+        fuel,
+    )
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_ind_rec_term(
+    genv: &Environment,
+    venv: &[Rc<Val>],
+    ind_name: &str,
+    levels: &[Rc<Level>],
+    motive_sort: &Sort,
+    params: &[Rc<Term>],
+    motive: &Term,
+    branches: &[Rc<Term>],
+    scrut: &Term,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    let mut param_vs = Vec::with_capacity(params.len());
+    for p in params {
+        param_vs.push(eval_with_fuel(genv, venv, p, fuel)?);
+    }
+    let motive_v = eval_with_fuel(genv, venv, motive, fuel)?;
+    let mut branch_vs = Vec::with_capacity(branches.len());
+    for b in branches {
+        branch_vs.push(eval_with_fuel(genv, venv, b, fuel)?);
+    }
+    let scrut_v = eval_with_fuel(genv, venv, scrut, fuel)?;
+    eval_ind_rec(
+        genv,
+        ind_name,
+        levels,
+        motive_sort,
+        param_vs,
+        motive_v,
+        branch_vs,
+        scrut_v,
+        fuel,
+    )
+}
+
+fn eval_const(
+    genv: &Environment,
+    name: &str,
+    levels: &[Rc<Level>],
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
     match genv.get(name) {
         Some(DeclEntry::Def {
             univ_params,
@@ -554,7 +798,7 @@ fn eval_const(genv: &Environment, name: &str, levels: &[Rc<Level>]) -> Rc<Val> {
         }) => {
             if *is_theorem {
                 // Theorems inhabit `SProp` — keep opaque (zero-cost proof irrelevance!)
-                Val::neu(Neutral::Const(name.to_string(), levels.to_vec()))
+                Ok(Val::neu(Neutral::Const(name.to_string(), levels.to_vec())))
             } else {
                 let lmap: BTreeMap<String, Rc<Level>> = univ_params
                     .iter()
@@ -562,23 +806,23 @@ fn eval_const(genv: &Environment, name: &str, levels: &[Rc<Level>]) -> Rc<Val> {
                     .zip(levels.iter().cloned())
                     .collect();
                 let inst = body.subst_levels(&lmap);
-                eval(genv, &[], &inst)
+                eval_with_fuel(genv, &[], &inst, fuel)
             }
         }
         Some(DeclEntry::Inductive(ind)) => {
             if ind.params.is_empty() {
-                Rc::new(Val::Ind {
+                Ok(Rc::new(Val::Ind {
                     name: ind.name.clone(),
                     levels: levels.to_vec(),
                     params: Vec::new(),
-                })
+                }))
             } else {
-                Rc::new(Val::PartialInd {
+                Ok(Rc::new(Val::PartialInd {
                     name: ind.name.clone(),
                     levels: levels.to_vec(),
                     arity: ind.params.len(),
                     args: Vec::new(),
-                })
+                }))
             }
         }
         Some(DeclEntry::Ctor {
@@ -587,53 +831,64 @@ fn eval_const(genv: &Environment, name: &str, levels: &[Rc<Level>]) -> Rc<Val> {
             ..
         }) => {
             if let Some(ind) = genv.get_inductive(ind_name) {
+                let ctor = ind.ctors.get(*ctor_idx).ok_or_else(|| {
+                    KernelError(format!(
+                        "constructor index {ctor_idx} out of range for `{ind_name}`"
+                    ))
+                })?;
                 let n_params = ind.params.len();
-                let n_fields = ind.ctors[*ctor_idx].fields.len();
+                let n_fields = ctor.fields.len();
                 let total = n_params + n_fields;
                 if total == 0 {
-                    Rc::new(Val::Ctor {
+                    Ok(Rc::new(Val::Ctor {
                         ind_name: ind_name.clone(),
                         ctor_idx: *ctor_idx,
                         levels: levels.to_vec(),
                         params: Vec::new(),
                         fields: Vec::new(),
-                    })
+                    }))
                 } else {
-                    Rc::new(Val::PartialCtor {
+                    Ok(Rc::new(Val::PartialCtor {
                         ind_name: ind_name.clone(),
                         ctor_idx: *ctor_idx,
                         levels: levels.to_vec(),
                         n_params,
                         total_arity: total,
                         args: Vec::new(),
-                    })
+                    }))
                 }
             } else {
-                Val::neu(Neutral::Const(name.to_string(), levels.to_vec()))
+                Ok(Val::neu(Neutral::Const(name.to_string(), levels.to_vec())))
             }
         }
-        _ => Val::neu(Neutral::Const(name.to_string(), levels.to_vec())),
+        _ => Ok(Val::neu(Neutral::Const(name.to_string(), levels.to_vec()))),
     }
 }
 
-pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> {
+pub fn apply_closure_with_fuel(
+    genv: &Environment,
+    cl: &Closure,
+    arg: Rc<Val>,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match cl {
         Closure::Term(env, body) => {
             let mut next = env.clone();
             next.push(arg);
-            eval(genv, &next, body)
+            eval_with_fuel(genv, &next, body, fuel)
         }
-        Closure::Const(v) => v.clone(),
+        Closure::Const(v) => Ok(v.clone()),
         Closure::ObsEqPi {
             cod_sort,
             cod,
             lhs,
             rhs,
         } => {
-            let cod_x = apply_closure(genv, cod, arg.clone());
-            let lx = apply(genv, lhs.clone(), arg.clone());
-            let rx = apply(genv, rhs.clone(), arg);
-            eval_obs_eq(genv, cod_sort, cod_x, lx, rx)
+            let cod_x = apply_closure_with_fuel(genv, cod, arg.clone(), fuel)?;
+            let lx = apply_with_fuel(genv, lhs.clone(), arg.clone(), fuel)?;
+            let rx = apply_with_fuel(genv, rhs.clone(), arg, fuel)?;
+            eval_obs_eq_with_fuel(genv, cod_sort, cod_x, lx, rx, fuel)
         }
         Closure::ObsEqSigma {
             fst_sort,
@@ -644,29 +899,27 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             rhs1,
             lhs2,
             rhs2,
-        } => {
-            if *snd_sort == Sort::SProp {
-                return Rc::new(Val::UnitS);
+        } => match snd_sort {
+            Sort::SProp => Ok(Rc::new(Val::UnitS)),
+            Sort::Type(snd_lvl) => {
+                let b_lhs = apply_closure_with_fuel(genv, cod, lhs1.clone(), fuel)?;
+                let b_rhs = apply_closure_with_fuel(genv, cod, rhs1.clone(), fuel)?;
+                let cong_e = make_cong_val(
+                    fst_sort.clone(),
+                    dom.clone(),
+                    Sort::Type(Level::succ(snd_lvl.clone())),
+                    Rc::new(Val::Sort(Sort::Type(snd_lvl.clone()))),
+                    cod.as_ref().clone(),
+                    lhs1.clone(),
+                    rhs1.clone(),
+                    b_lhs.clone(),
+                    arg,
+                );
+                let casted =
+                    eval_cast_with_fuel(genv, snd_lvl, b_lhs, b_rhs.clone(), cong_e, lhs2.clone(), fuel)?;
+                eval_obs_eq_with_fuel(genv, snd_sort, b_rhs, casted, rhs2.clone(), fuel)
             }
-            let Sort::Type(snd_lvl) = snd_sort else {
-                unreachable!()
-            };
-            let b_lhs = apply_closure(genv, cod, lhs1.clone());
-            let b_rhs = apply_closure(genv, cod, rhs1.clone());
-            let cong_e = make_cong_val(
-                fst_sort.clone(),
-                dom.clone(),
-                Sort::Type(Level::succ(snd_lvl.clone())),
-                Rc::new(Val::Sort(Sort::Type(snd_lvl.clone()))),
-                cod.as_ref().clone(),
-                lhs1.clone(),
-                rhs1.clone(),
-                b_lhs.clone(),
-                arg,
-            );
-            let casted = eval_cast(genv, snd_lvl, b_lhs, b_rhs.clone(), cong_e, lhs2.clone());
-            eval_obs_eq(genv, snd_sort, b_rhs, casted, rhs2.clone())
-        }
+        },
         Closure::ObsEqTypePiOuter {
             dom_level,
             cod_sort,
@@ -674,7 +927,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             cod1,
             dom2,
             cod2,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "x".to_string(),
             dom_sort: Sort::Type(dom_level.clone()),
             cod_sort: Sort::SProp,
@@ -688,7 +941,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 cod2: cod2.clone(),
                 eq_dom: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypePiInner {
             dom_level,
             cod_sort,
@@ -698,15 +951,24 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             cod2,
             eq_dom,
         } => {
-            let x1 = eval_cast(genv, dom_level, dom2.clone(), dom1.clone(), eq_dom.clone(), arg.clone());
-            let c1 = apply_closure(genv, cod1, x1);
-            let c2 = apply_closure(genv, cod2, arg);
-            eval_obs_eq(
+            let x1 = eval_cast_with_fuel(
+                genv,
+                dom_level,
+                dom2.clone(),
+                dom1.clone(),
+                eq_dom.clone(),
+                arg.clone(),
+                fuel,
+            )?;
+            let c1 = apply_closure_with_fuel(genv, cod1, x1, fuel)?;
+            let c2 = apply_closure_with_fuel(genv, cod2, arg, fuel)?;
+            eval_obs_eq_with_fuel(
                 genv,
                 &cod_sort.sort_of(),
                 Rc::new(Val::Sort(cod_sort.clone())),
                 c1,
                 c2,
+                fuel,
             )
         }
         Closure::ObsEqTypeSigmaOuter {
@@ -716,7 +978,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             snd1,
             fst2,
             snd2,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "x".to_string(),
             dom_sort: Sort::Type(fst_level.clone()),
             cod_sort: Sort::SProp,
@@ -730,7 +992,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 snd2: snd2.clone(),
                 eq_fst: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypeSigmaInner {
             fst_level,
             snd_sort,
@@ -740,15 +1002,24 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             snd2,
             eq_fst,
         } => {
-            let x2 = eval_cast(genv, fst_level, fst1.clone(), fst2.clone(), eq_fst.clone(), arg.clone());
-            let s1 = apply_closure(genv, snd1, arg);
-            let s2 = apply_closure(genv, snd2, x2);
-            eval_obs_eq(
+            let x2 = eval_cast_with_fuel(
+                genv,
+                fst_level,
+                fst1.clone(),
+                fst2.clone(),
+                eq_fst.clone(),
+                arg.clone(),
+                fuel,
+            )?;
+            let s1 = apply_closure_with_fuel(genv, snd1, arg, fuel)?;
+            let s2 = apply_closure_with_fuel(genv, snd2, x2, fuel)?;
+            eval_obs_eq_with_fuel(
                 genv,
                 &snd_sort.sort_of(),
                 Rc::new(Val::Sort(snd_sort.clone())),
                 s1,
                 s2,
+                fuel,
             )
         }
         Closure::ObsEqTypeQuotOuter {
@@ -757,7 +1028,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             rel1,
             ty2,
             rel2,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "x".to_string(),
             dom_sort: Sort::Type(level.clone()),
             cod_sort: Sort::SProp,
@@ -770,7 +1041,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 rel2: rel2.clone(),
                 eq_ty: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypeQuotX {
             level,
             ty1,
@@ -778,7 +1049,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             ty2,
             rel2,
             eq_ty,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "y".to_string(),
             dom_sort: Sort::Type(level.clone()),
             cod_sort: Sort::SProp,
@@ -792,7 +1063,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 eq_ty: eq_ty.clone(),
                 x: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypeQuotY {
             level,
             ty1,
@@ -802,18 +1073,43 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             eq_ty,
             x,
         } => {
-            let lhs = apply(genv, apply(genv, rel1.clone(), x.clone()), arg.clone());
-            let x2 = eval_cast(genv, level, ty1.clone(), ty2.clone(), eq_ty.clone(), x.clone());
-            let y2 = eval_cast(genv, level, ty1.clone(), ty2.clone(), eq_ty.clone(), arg);
-            let rhs = apply(genv, apply(genv, rel2.clone(), x2), y2);
-            eval_obs_eq(genv, &Sort::type0(), Rc::new(Val::Sort(Sort::SProp)), lhs, rhs)
+            let r1x = apply_with_fuel(genv, rel1.clone(), x.clone(), fuel)?;
+            let lhs = apply_with_fuel(genv, r1x, arg.clone(), fuel)?;
+            let x2 = eval_cast_with_fuel(
+                genv,
+                level,
+                ty1.clone(),
+                ty2.clone(),
+                eq_ty.clone(),
+                x.clone(),
+                fuel,
+            )?;
+            let y2 = eval_cast_with_fuel(
+                genv,
+                level,
+                ty1.clone(),
+                ty2.clone(),
+                eq_ty.clone(),
+                arg,
+                fuel,
+            )?;
+            let r2x = apply_with_fuel(genv, rel2.clone(), x2, fuel)?;
+            let rhs = apply_with_fuel(genv, r2x, y2, fuel)?;
+            eval_obs_eq_with_fuel(
+                genv,
+                &Sort::type0(),
+                Rc::new(Val::Sort(Sort::SProp)),
+                lhs,
+                rhs,
+                fuel,
+            )
         }
         Closure::ObsEqTypePiSPropOuter {
             cod_sort,
             cod1,
             dom2,
             cod2,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "x".to_string(),
             dom_sort: Sort::SProp,
             cod_sort: Sort::SProp,
@@ -824,22 +1120,24 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 cod2: cod2.clone(),
                 eq_dom: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypePiSPropInner {
             cod_sort,
             cod1,
             cod2,
             eq_dom,
         } => {
-            let x1 = apply(genv, proj_fst(eq_dom.clone()), arg.clone());
-            let c1 = apply_closure(genv, cod1, x1);
-            let c2 = apply_closure(genv, cod2, arg);
-            eval_obs_eq(
+            let fwd = proj_fst(eq_dom.clone())?;
+            let x1 = apply_with_fuel(genv, fwd, arg.clone(), fuel)?;
+            let c1 = apply_closure_with_fuel(genv, cod1, x1, fuel)?;
+            let c2 = apply_closure_with_fuel(genv, cod2, arg, fuel)?;
+            eval_obs_eq_with_fuel(
                 genv,
                 &cod_sort.sort_of(),
                 Rc::new(Val::Sort(cod_sort.clone())),
                 c1,
                 c2,
+                fuel,
             )
         }
         Closure::ObsEqTypeSigmaSPropOuter {
@@ -847,7 +1145,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             fst1,
             snd1,
             snd2,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: "x".to_string(),
             dom_sort: Sort::SProp,
             cod_sort: Sort::SProp,
@@ -858,22 +1156,24 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                 snd2: snd2.clone(),
                 eq_fst: arg,
             },
-        }),
+        })),
         Closure::ObsEqTypeSigmaSPropInner {
             snd_sort,
             snd1,
             snd2,
             eq_fst,
         } => {
-            let x2 = apply(genv, proj_fst(eq_fst.clone()), arg.clone());
-            let s1 = apply_closure(genv, snd1, arg);
-            let s2 = apply_closure(genv, snd2, x2);
-            eval_obs_eq(
+            let fwd = proj_fst(eq_fst.clone())?;
+            let x2 = apply_with_fuel(genv, fwd, arg.clone(), fuel)?;
+            let s1 = apply_closure_with_fuel(genv, snd1, arg, fuel)?;
+            let s2 = apply_closure_with_fuel(genv, snd2, x2, fuel)?;
+            eval_obs_eq_with_fuel(
                 genv,
                 &snd_sort.sort_of(),
                 Rc::new(Val::Sort(snd_sort.clone())),
                 s1,
                 s2,
+                fuel,
             )
         }
         Closure::CastPi {
@@ -886,14 +1186,22 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             eq,
             fun,
         } => {
-            let eq_dom = proj_fst(eq.clone());
-            let eq_cod_fn = proj_snd(eq.clone());
-            let x1 = eval_cast(genv, dom_level, dom2.clone(), dom1.clone(), eq_dom, arg.clone());
-            let c1 = apply_closure(genv, cod1, x1.clone());
-            let c2 = apply_closure(genv, cod2, arg.clone());
-            let eq_cod = apply(genv, eq_cod_fn, arg);
-            let fx = apply(genv, fun.clone(), x1);
-            eval_cast(genv, cod_level, c1, c2, eq_cod, fx)
+            let eq_dom = proj_fst(eq.clone())?;
+            let eq_cod_fn = proj_snd(eq.clone())?;
+            let x1 = eval_cast_with_fuel(
+                genv,
+                dom_level,
+                dom2.clone(),
+                dom1.clone(),
+                eq_dom,
+                arg.clone(),
+                fuel,
+            )?;
+            let c1 = apply_closure_with_fuel(genv, cod1, x1.clone(), fuel)?;
+            let c2 = apply_closure_with_fuel(genv, cod2, arg.clone(), fuel)?;
+            let eq_cod = apply_with_fuel(genv, eq_cod_fn, arg, fuel)?;
+            let fx = apply_with_fuel(genv, fun.clone(), x1, fuel)?;
+            eval_cast_with_fuel(genv, cod_level, c1, c2, eq_cod, fx, fuel)
         }
         Closure::CastPiSProp {
             cod_level,
@@ -902,14 +1210,15 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             eq,
             fun,
         } => {
-            let eq_dom = proj_fst(eq.clone());
-            let eq_cod_fn = proj_snd(eq.clone());
-            let x1 = apply(genv, proj_fst(eq_dom), arg.clone());
-            let c1 = apply_closure(genv, cod1, x1.clone());
-            let c2 = apply_closure(genv, cod2, arg.clone());
-            let eq_cod = apply(genv, eq_cod_fn, arg);
-            let fx = apply(genv, fun.clone(), x1);
-            eval_cast(genv, cod_level, c1, c2, eq_cod, fx)
+            let eq_dom = proj_fst(eq.clone())?;
+            let eq_cod_fn = proj_snd(eq.clone())?;
+            let eq_dom_fwd = proj_fst(eq_dom)?;
+            let x1 = apply_with_fuel(genv, eq_dom_fwd, arg.clone(), fuel)?;
+            let c1 = apply_closure_with_fuel(genv, cod1, x1.clone(), fuel)?;
+            let c2 = apply_closure_with_fuel(genv, cod2, arg.clone(), fuel)?;
+            let eq_cod = apply_with_fuel(genv, eq_cod_fn, arg, fuel)?;
+            let fx = apply_with_fuel(genv, fun.clone(), x1, fuel)?;
+            eval_cast_with_fuel(genv, cod_level, c1, c2, eq_cod, fx, fuel)
         }
         Closure::IndRecIH {
             ind_name,
@@ -922,7 +1231,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             remaining_doms,
             dom_env,
         } => {
-            let next_fn = apply(genv, field_fn.clone(), arg.clone());
+            let next_fn = apply_with_fuel(genv, field_fn.clone(), arg.clone(), fuel)?;
             if remaining_doms.is_empty() {
                 eval_ind_rec(
                     genv,
@@ -933,13 +1242,14 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                     motive.clone(),
                     branches.clone(),
                     next_fn,
+                    fuel,
                 )
             } else {
                 let mut next_env = dom_env.clone();
                 next_env.push(arg);
                 let (next_name, next_dom_t) = &remaining_doms[0];
-                let next_dom_v = eval(genv, &next_env, next_dom_t);
-                Rc::new(Val::Lam {
+                let next_dom_v = eval_with_fuel(genv, &next_env, next_dom_t, fuel)?;
+                Ok(Rc::new(Val::Lam {
                     name: next_name.clone(),
                     dom: next_dom_v,
                     body: Closure::IndRecIH {
@@ -953,7 +1263,7 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
                         remaining_doms: remaining_doms[1..].to_vec(),
                         dom_env: next_env,
                     },
-                })
+                }))
             }
         }
         Closure::UnpackTupleEval {
@@ -962,9 +1272,9 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             body,
         } => {
             let mut env = prefix_env.clone();
-            let unpacked = unpack_left_tuple(arg, *arity);
+            let unpacked = unpack_left_tuple(arg, *arity)?;
             env.extend(unpacked);
-            eval(genv, &env, body)
+            eval_with_fuel(genv, &env, body, fuel)
         }
         Closure::CongMotive {
             cod_sort,
@@ -972,15 +1282,19 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             fun_lhs,
             fun,
         } => {
-            let fz = apply_closure(genv, fun, arg);
-            eval_obs_eq(genv, cod_sort, cod_ty.clone(), fun_lhs.clone(), fz)
+            let fz = apply_closure_with_fuel(genv, fun, arg, fuel)?;
+            eval_obs_eq_with_fuel(genv, cod_sort, cod_ty.clone(), fun_lhs.clone(), fz, fuel)
         }
     }
 }
 
 /// Pack values `[v_0, ..., v_{n-1}]` into a left-associated nested Pair `((v_0, v_1), ...)`.
-fn pack_left_tuple(vals: &[Rc<Val>], sigma_types: &[Rc<Val>]) -> Rc<Val> {
-    assert!(!vals.is_empty());
+fn pack_left_tuple(vals: &[Rc<Val>], sigma_types: &[Rc<Val>]) -> Result<Rc<Val>, KernelError> {
+    if vals.is_empty() || vals.len() != sigma_types.len() {
+        return Err(KernelError(
+            "internal NbE error: empty or mismatched telescope tuple".to_string(),
+        ));
+    }
     let mut acc = vals[0].clone();
     for i in 1..vals.len() {
         acc = Rc::new(Val::Pair {
@@ -989,26 +1303,26 @@ fn pack_left_tuple(vals: &[Rc<Val>], sigma_types: &[Rc<Val>]) -> Rc<Val> {
             sigma_ty: sigma_types[i].clone(),
         });
     }
-    acc
+    Ok(acc)
 }
 
 /// Unpack a left-associated nested Pair of length `arity` back into `[v_0, ..., v_{arity-1}]`.
-fn unpack_left_tuple(val: Rc<Val>, arity: usize) -> Vec<Rc<Val>> {
+fn unpack_left_tuple(val: Rc<Val>, arity: usize) -> Result<Vec<Rc<Val>>, KernelError> {
     if arity == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if arity == 1 {
-        return vec![val];
+        return Ok(vec![val]);
     }
     let mut out = Vec::with_capacity(arity);
     let mut cur = val;
     for _ in (1..arity).rev() {
-        out.push(proj_snd(cur.clone()));
-        cur = proj_fst(cur);
+        out.push(proj_snd(cur.clone())?);
+        cur = proj_fst(cur)?;
     }
     out.push(cur);
     out.reverse();
-    out
+    Ok(out)
 }
 
 /// Compute intermediate packed Sigma types `[T_0, Σ T_0 T_1, ...]` for `pack_left_tuple`.
@@ -1016,11 +1330,17 @@ fn pack_telescope_stages(
     genv: &Environment,
     prefix_env: &[Rc<Val>],
     specs: &[(String, Sort, Rc<Term>)],
-) -> (Vec<Sort>, Vec<Rc<Val>>) {
+    fuel: &mut Fuel,
+) -> Result<(Vec<Sort>, Vec<Rc<Val>>), KernelError> {
+    if specs.is_empty() {
+        return Err(KernelError(
+            "internal NbE error: empty telescope specs".to_string(),
+        ));
+    }
     let mut sorts = Vec::with_capacity(specs.len());
     let mut tys = Vec::with_capacity(specs.len());
     let mut cur_sort = specs[0].1.clone();
-    let mut cur_ty = eval(genv, prefix_env, &specs[0].2);
+    let mut cur_ty = eval_with_fuel(genv, prefix_env, &specs[0].2, fuel)?;
     sorts.push(cur_sort.clone());
     tys.push(cur_ty.clone());
     for k in 1..specs.len() {
@@ -1040,7 +1360,7 @@ fn pack_telescope_stages(
         sorts.push(cur_sort.clone());
         tys.push(cur_ty.clone());
     }
-    (sorts, tys)
+    Ok((sorts, tys))
 }
 
 /// Build semantic `cong fun eq : fun lhs ~[cod_ty] fun rhs` using `SubstS`.
@@ -1082,9 +1402,15 @@ fn make_cong_val(
     })
 }
 
-pub fn apply(genv: &Environment, f: Rc<Val>, a: Rc<Val>) -> Rc<Val> {
+pub fn apply_with_fuel(
+    genv: &Environment,
+    f: Rc<Val>,
+    a: Rc<Val>,
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match f.as_ref() {
-        Val::Lam { body, .. } => apply_closure(genv, body, a),
+        Val::Lam { body, .. } => apply_closure_with_fuel(genv, body, a, fuel),
         Val::PartialInd {
             name,
             levels,
@@ -1094,18 +1420,18 @@ pub fn apply(genv: &Environment, f: Rc<Val>, a: Rc<Val>) -> Rc<Val> {
             let mut next = args.clone();
             next.push(a);
             if next.len() == *arity {
-                Rc::new(Val::Ind {
+                Ok(Rc::new(Val::Ind {
                     name: name.clone(),
                     levels: levels.clone(),
                     params: next,
-                })
+                }))
             } else {
-                Rc::new(Val::PartialInd {
+                Ok(Rc::new(Val::PartialInd {
                     name: name.clone(),
                     levels: levels.clone(),
                     arity: *arity,
                     args: next,
-                })
+                }))
             }
         }
         Val::PartialCtor {
@@ -1121,56 +1447,64 @@ pub fn apply(genv: &Environment, f: Rc<Val>, a: Rc<Val>) -> Rc<Val> {
             if next.len() == *total_arity {
                 let params = next[..*n_params].to_vec();
                 let fields = next[*n_params..].to_vec();
-                Rc::new(Val::Ctor {
+                Ok(Rc::new(Val::Ctor {
                     ind_name: ind_name.clone(),
                     ctor_idx: *ctor_idx,
                     levels: levels.clone(),
                     params,
                     fields,
-                })
+                }))
             } else {
-                Rc::new(Val::PartialCtor {
+                Ok(Rc::new(Val::PartialCtor {
                     ind_name: ind_name.clone(),
                     ctor_idx: *ctor_idx,
                     levels: levels.clone(),
                     n_params: *n_params,
                     total_arity: *total_arity,
                     args: next,
-                })
+                }))
             }
         }
-        Val::Neutral(n) => Val::neu(Neutral::App(n.clone(), a)),
-        _ => panic!("NbE apply to non-function value: {f:?}"),
+        Val::Neutral(n) => Ok(Val::neu(Neutral::App(n.clone(), a))),
+        _ => Err(KernelError(
+            "NbE apply: attempted to apply a non-function value".to_string(),
+        )),
     }
 }
 
-pub fn proj_fst(v: Rc<Val>) -> Rc<Val> {
+pub fn proj_fst(v: Rc<Val>) -> Result<Rc<Val>, KernelError> {
     match v.as_ref() {
-        Val::Pair { fst, .. } => fst.clone(),
-        Val::Neutral(n) => Val::neu(Neutral::Fst(n.clone())),
-        _ => panic!("NbE fst of non-pair value: {v:?}"),
+        Val::Pair { fst, .. } => Ok(fst.clone()),
+        Val::Neutral(n) => Ok(Val::neu(Neutral::Fst(n.clone()))),
+        _ => Err(KernelError(
+            "NbE proj_fst: attempted `.1` on a non-pair value".to_string(),
+        )),
     }
 }
 
-pub fn proj_snd(v: Rc<Val>) -> Rc<Val> {
+pub fn proj_snd(v: Rc<Val>) -> Result<Rc<Val>, KernelError> {
     match v.as_ref() {
-        Val::Pair { snd, .. } => snd.clone(),
-        Val::Neutral(n) => Val::neu(Neutral::Snd(n.clone())),
-        _ => panic!("NbE snd of non-pair value: {v:?}"),
+        Val::Pair { snd, .. } => Ok(snd.clone()),
+        Val::Neutral(n) => Ok(Val::neu(Neutral::Snd(n.clone()))),
+        _ => Err(KernelError(
+            "NbE proj_snd: attempted `.2` on a non-pair value".to_string(),
+        )),
     }
 }
 
 /// OTT Structural Evaluation of Observational Equality `lhs ~[ty] rhs : SProp`.
-pub fn eval_obs_eq(
+pub fn eval_obs_eq_with_fuel(
     genv: &Environment,
     ty_sort: &Sort,
     ty: Rc<Val>,
     lhs: Rc<Val>,
     rhs: Rc<Val>,
-) -> Rc<Val> {
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     // 1. Elements of any `SProp` are trivially observationally equal!
     if ty_sort.is_sprop() {
-        return Rc::new(Val::UnitS);
+        return Ok(Rc::new(Val::UnitS));
     }
 
     match ty.as_ref() {
@@ -1190,7 +1524,7 @@ pub fn eval_obs_eq(
                 dom: rhs,
                 cod: Closure::Const(lhs),
             });
-            Val::and_s(fwd, bwd)
+            Ok(Val::and_s(fwd, bwd))
         }
 
         // 3. Function extensionality (`funext`): `f ~[Π x:A. B] g  ≡  ∀ x:A, f x ~[B x] g x`
@@ -1200,7 +1534,7 @@ pub fn eval_obs_eq(
             cod_sort,
             dom,
             cod,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: name.clone(),
             dom_sort: dom_sort.clone(),
             cod_sort: Sort::SProp,
@@ -1211,7 +1545,7 @@ pub fn eval_obs_eq(
                 lhs,
                 rhs,
             },
-        }),
+        })),
 
         // 4. Pair equality on `Σ x:A. B`
         Val::Sigma {
@@ -1221,12 +1555,19 @@ pub fn eval_obs_eq(
             snd,
             ..
         } => {
-            let lhs1 = proj_fst(lhs.clone());
-            let rhs1 = proj_fst(rhs.clone());
-            let lhs2 = proj_snd(lhs);
-            let rhs2 = proj_snd(rhs);
-            let eq1 = eval_obs_eq(genv, fst_sort, fst.clone(), lhs1.clone(), rhs1.clone());
-            Rc::new(Val::Sigma {
+            let lhs1 = proj_fst(lhs.clone())?;
+            let rhs1 = proj_fst(rhs.clone())?;
+            let lhs2 = proj_snd(lhs)?;
+            let rhs2 = proj_snd(rhs)?;
+            let eq1 = eval_obs_eq_with_fuel(
+                genv,
+                fst_sort,
+                fst.clone(),
+                lhs1.clone(),
+                rhs1.clone(),
+                fuel,
+            )?;
+            Ok(Rc::new(Val::Sigma {
                 name: "e".to_string(),
                 fst_sort: Sort::SProp,
                 snd_sort: Sort::SProp,
@@ -1241,7 +1582,7 @@ pub fn eval_obs_eq(
                     lhs2,
                     rhs2,
                 },
-            })
+            }))
         }
 
         // 5. Native Quotient equality: `⟦a⟧ ~[Quot A R] ⟦b⟧  ≡  R a b`
@@ -1249,18 +1590,19 @@ pub fn eval_obs_eq(
             if let (Val::QuotMk { val: a, .. }, Val::QuotMk { val: b, .. }) =
                 (lhs.as_ref(), rhs.as_ref())
             {
-                apply(genv, apply(genv, rel.clone(), a.clone()), b.clone())
+                let ra = apply_with_fuel(genv, rel.clone(), a.clone(), fuel)?;
+                apply_with_fuel(genv, ra, b.clone(), fuel)
             } else {
-                Val::neu(Neutral::ObsEq {
+                Ok(Val::neu(Neutral::ObsEq {
                     ty_sort: ty_sort.clone(),
                     ty,
                     lhs,
                     rhs,
-                })
+                }))
             }
         }
 
-        // 6. Inductive constructor equality (injectivity + disjointness)
+        // 6. Inductive constructor equality (injectivity + disjointness + dependent fields)
         Val::Ind {
             name,
             levels,
@@ -1283,12 +1625,14 @@ pub fn eval_obs_eq(
             {
                 if n1 == name && n2 == name {
                     if ci != cj {
-                        return Rc::new(Val::EmptyS);
+                        return Ok(Rc::new(Val::EmptyS));
                     }
                     if let Some(ind) = genv.get_inductive(name) {
-                        let ctor = &ind.ctors[*ci];
+                        let ctor = ind.ctors.get(*ci).ok_or_else(|| {
+                            KernelError(format!("invalid constructor index {ci} for `{name}`"))
+                        })?;
                         if ctor.fields.is_empty() {
-                            return Rc::new(Val::UnitS);
+                            return Ok(Rc::new(Val::UnitS));
                         }
                         let lmap: BTreeMap<String, Rc<Level>> = ind
                             .univ_params
@@ -1296,8 +1640,6 @@ pub fn eval_obs_eq(
                             .cloned()
                             .zip(levels.iter().cloned())
                             .collect();
-                        // Pack constructor fields into a dependent Sigma telescope so dependent fields
-                        // (e.g. `W.sup (a : A) (f : B a → W A B)`) get exact cast-mediated equality!
                         let specs: Vec<(String, Sort, Rc<Term>)> = ctor
                             .fields
                             .iter()
@@ -1309,33 +1651,40 @@ pub fn eval_obs_eq(
                                 )
                             })
                             .collect();
-                        let (sorts, stages) = pack_telescope_stages(genv, params, &specs);
-                        let pack_sort = sorts.last().unwrap();
-                        let pack_ty = stages.last().unwrap().clone();
-                        let lhs_pack = pack_left_tuple(f1, &stages);
-                        let rhs_pack = pack_left_tuple(f2, &stages);
-                        return eval_obs_eq(genv, pack_sort, pack_ty, lhs_pack, rhs_pack);
+                        let (sorts, stages) = pack_telescope_stages(genv, params, &specs, fuel)?;
+                        let pack_sort = sorts
+                            .last()
+                            .ok_or_else(|| KernelError("empty constructor telescope".to_string()))?;
+                        let pack_ty = stages
+                            .last()
+                            .ok_or_else(|| KernelError("empty constructor telescope".to_string()))?
+                            .clone();
+                        let lhs_pack = pack_left_tuple(f1, &stages)?;
+                        let rhs_pack = pack_left_tuple(f2, &stages)?;
+                        return eval_obs_eq_with_fuel(
+                            genv, pack_sort, pack_ty, lhs_pack, rhs_pack, fuel,
+                        );
                     }
                 }
             }
-            Val::neu(Neutral::ObsEq {
+            Ok(Val::neu(Neutral::ObsEq {
                 ty_sort: ty_sort.clone(),
                 ty,
                 lhs,
                 rhs,
-            })
+            }))
         }
 
         // 7. Structural equality on `Type u`
-        Val::Sort(Sort::Type(u)) => eval_obs_eq_type(genv, u, lhs, rhs),
+        Val::Sort(Sort::Type(u)) => eval_obs_eq_type(genv, u, lhs, rhs, fuel),
 
         // 8. Stuck on neutral type
-        _ => Val::neu(Neutral::ObsEq {
+        _ => Ok(Val::neu(Neutral::ObsEq {
             ty_sort: ty_sort.clone(),
             ty,
             lhs,
             rhs,
-        }),
+        })),
     }
 }
 
@@ -1356,16 +1705,18 @@ fn eval_obs_eq_type(
     level: &Rc<Level>,
     lhs: Rc<Val>,
     rhs: Rc<Val>,
-) -> Rc<Val> {
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match (lhs.as_ref(), rhs.as_ref()) {
         (Val::Sort(s1), Val::Sort(s2)) => {
             if s1 == s2 {
-                Rc::new(Val::UnitS)
+                Ok(Rc::new(Val::UnitS))
             } else {
-                Rc::new(Val::EmptyS)
+                Ok(Rc::new(Val::EmptyS))
             }
         }
-        (Val::UnitS, Val::UnitS) | (Val::EmptyS, Val::EmptyS) => Rc::new(Val::UnitS),
+        (Val::UnitS, Val::UnitS) | (Val::EmptyS, Val::EmptyS) => Ok(Rc::new(Val::UnitS)),
         (
             Val::Pi {
                 dom_sort: ds1,
@@ -1383,18 +1734,19 @@ fn eval_obs_eq_type(
             },
         ) => {
             let (Some(ds), Some(cs)) = (join_sorts(ds1, ds2), join_sorts(cs1, cs2)) else {
-                return Rc::new(Val::EmptyS);
+                return Ok(Rc::new(Val::EmptyS));
             };
             match ds {
                 Sort::SProp => {
-                    let eq_dom = eval_obs_eq(
+                    let eq_dom = eval_obs_eq_with_fuel(
                         genv,
                         &Sort::type0(),
                         Rc::new(Val::Sort(Sort::SProp)),
                         dom2.clone(),
                         dom1.clone(),
-                    );
-                    Rc::new(Val::Sigma {
+                        fuel,
+                    )?;
+                    Ok(Rc::new(Val::Sigma {
                         name: "eA".to_string(),
                         fst_sort: Sort::SProp,
                         snd_sort: Sort::SProp,
@@ -1405,17 +1757,18 @@ fn eval_obs_eq_type(
                             dom2: dom2.clone(),
                             cod2: Box::new(cod2.clone()),
                         },
-                    })
+                    }))
                 }
                 Sort::Type(dom_lvl) => {
-                    let eq_dom = eval_obs_eq(
+                    let eq_dom = eval_obs_eq_with_fuel(
                         genv,
                         &Sort::Type(Level::succ(dom_lvl.clone())),
                         Rc::new(Val::Sort(Sort::Type(dom_lvl.clone()))),
                         dom2.clone(),
                         dom1.clone(),
-                    );
-                    Rc::new(Val::Sigma {
+                        fuel,
+                    )?;
+                    Ok(Rc::new(Val::Sigma {
                         name: "eA".to_string(),
                         fst_sort: Sort::SProp,
                         snd_sort: Sort::SProp,
@@ -1428,7 +1781,7 @@ fn eval_obs_eq_type(
                             dom2: dom2.clone(),
                             cod2: Box::new(cod2.clone()),
                         },
-                    })
+                    }))
                 }
             }
         }
@@ -1449,18 +1802,19 @@ fn eval_obs_eq_type(
             },
         ) => {
             let (Some(fs), Some(ss)) = (join_sorts(fs1, fs2), join_sorts(ss1, ss2)) else {
-                return Rc::new(Val::EmptyS);
+                return Ok(Rc::new(Val::EmptyS));
             };
             match fs {
                 Sort::SProp => {
-                    let eq_fst = eval_obs_eq(
+                    let eq_fst = eval_obs_eq_with_fuel(
                         genv,
                         &Sort::type0(),
                         Rc::new(Val::Sort(Sort::SProp)),
                         fst1.clone(),
                         fst2.clone(),
-                    );
-                    Rc::new(Val::Sigma {
+                        fuel,
+                    )?;
+                    Ok(Rc::new(Val::Sigma {
                         name: "eA".to_string(),
                         fst_sort: Sort::SProp,
                         snd_sort: Sort::SProp,
@@ -1471,17 +1825,18 @@ fn eval_obs_eq_type(
                             snd1: Box::new(snd1.clone()),
                             snd2: Box::new(snd2.clone()),
                         },
-                    })
+                    }))
                 }
                 Sort::Type(fst_lvl) => {
-                    let eq_fst = eval_obs_eq(
+                    let eq_fst = eval_obs_eq_with_fuel(
                         genv,
                         &Sort::Type(Level::succ(fst_lvl.clone())),
                         Rc::new(Val::Sort(Sort::Type(fst_lvl.clone()))),
                         fst1.clone(),
                         fst2.clone(),
-                    );
-                    Rc::new(Val::Sigma {
+                        fuel,
+                    )?;
+                    Ok(Rc::new(Val::Sigma {
                         name: "eA".to_string(),
                         fst_sort: Sort::SProp,
                         snd_sort: Sort::SProp,
@@ -1494,7 +1849,7 @@ fn eval_obs_eq_type(
                             fst2: fst2.clone(),
                             snd2: Box::new(snd2.clone()),
                         },
-                    })
+                    }))
                 }
             }
         }
@@ -1513,14 +1868,15 @@ fn eval_obs_eq_type(
             },
         ) => {
             let ql = Level::max(l1.clone(), l2.clone());
-            let eq_ty = eval_obs_eq(
+            let eq_ty = eval_obs_eq_with_fuel(
                 genv,
                 &Sort::Type(Level::succ(ql.clone())),
                 Rc::new(Val::Sort(Sort::Type(ql.clone()))),
                 ty1.clone(),
                 ty2.clone(),
-            );
-            Rc::new(Val::Sigma {
+                fuel,
+            )?;
+            Ok(Rc::new(Val::Sigma {
                 name: "eA".to_string(),
                 fst_sort: Sort::SProp,
                 snd_sort: Sort::SProp,
@@ -1532,7 +1888,7 @@ fn eval_obs_eq_type(
                     ty2: ty2.clone(),
                     rel2: rel2.clone(),
                 },
-            })
+            }))
         }
         (
             Val::Ind {
@@ -1547,10 +1903,10 @@ fn eval_obs_eq_type(
             },
         ) => {
             if n1 != n2 || ls1 != ls2 {
-                return Rc::new(Val::EmptyS);
+                return Ok(Rc::new(Val::EmptyS));
             }
             if p1.is_empty() {
-                return Rc::new(Val::UnitS);
+                return Ok(Rc::new(Val::UnitS));
             }
             if let Some(ind) = genv.get_inductive(n1) {
                 let lmap: BTreeMap<String, Rc<Level>> = ind
@@ -1570,39 +1926,46 @@ fn eval_obs_eq_type(
                         )
                     })
                     .collect();
-                let (sorts, stages) = pack_telescope_stages(genv, &[], &specs);
-                let pack_sort = sorts.last().unwrap();
-                let pack_ty = stages.last().unwrap().clone();
-                let lhs_pack = pack_left_tuple(p1, &stages);
-                let rhs_pack = pack_left_tuple(p2, &stages);
-                return eval_obs_eq(genv, pack_sort, pack_ty, lhs_pack, rhs_pack);
+                let (sorts, stages) = pack_telescope_stages(genv, &[], &specs, fuel)?;
+                let pack_sort = sorts
+                    .last()
+                    .ok_or_else(|| KernelError("empty parameter telescope".to_string()))?;
+                let pack_ty = stages
+                    .last()
+                    .ok_or_else(|| KernelError("empty parameter telescope".to_string()))?
+                    .clone();
+                let lhs_pack = pack_left_tuple(p1, &stages)?;
+                let rhs_pack = pack_left_tuple(p2, &stages)?;
+                return eval_obs_eq_with_fuel(genv, pack_sort, pack_ty, lhs_pack, rhs_pack, fuel);
             }
-            Rc::new(Val::UnitS)
+            Ok(Rc::new(Val::UnitS))
         }
         // Any neutral side stays neutral
-        (Val::Neutral(_), _) | (_, Val::Neutral(_)) => Val::neu(Neutral::ObsEq {
+        (Val::Neutral(_), _) | (_, Val::Neutral(_)) => Ok(Val::neu(Neutral::ObsEq {
             ty_sort: Sort::Type(Level::succ(level.clone())),
             ty: Rc::new(Val::Sort(Sort::Type(level.clone()))),
             lhs,
             rhs,
-        }),
+        })),
         // Distinct canonical type formers are disjoint (`⊥_s`)
-        _ => Rc::new(Val::EmptyS),
+        _ => Ok(Rc::new(Val::EmptyS)),
     }
 }
 
 /// OTT Type-Directed `cast`: computes purely on the structure of `from` and `to`, never inspecting `eq`!
-pub fn eval_cast(
+pub fn eval_cast_with_fuel(
     genv: &Environment,
     level: &Rc<Level>,
     from: Rc<Val>,
     to: Rc<Val>,
     eq: Rc<Val>,
     val: Rc<Val>,
-) -> Rc<Val> {
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match (from.as_ref(), to.as_ref()) {
         // Sorts cast as identity
-        (Val::Sort(s1), Val::Sort(s2)) if s1 == s2 => val,
+        (Val::Sort(s1), Val::Sort(s2)) if s1 == s2 => Ok(val),
 
         // Parameterless inductives (e.g. Nat, Bool, Unit) cast directly as identity!
         (
@@ -1616,7 +1979,7 @@ pub fn eval_cast(
                 params: p2,
                 ..
             },
-        ) if n1 == n2 && p1.is_empty() && p2.is_empty() => val,
+        ) if n1 == n2 && p1.is_empty() && p2.is_empty() => Ok(val),
 
         // Parameterized inductives cast constructor-by-constructor when val is a constructor,
         // deriving genuine `SubstS` congruence proofs for every field type from `eq : Ind p1 ~ Ind p2`!
@@ -1632,159 +1995,19 @@ pub fn eval_cast(
                 params: p2,
             },
         ) if n1 == n2 && ls1 == ls2 => {
-            if let Val::Ctor {
-                ind_name,
-                ctor_idx,
-                fields,
-                ..
-            } = val.as_ref()
-            {
-                if ind_name == n1 {
-                    if let Some(ind) = genv.get_inductive(n1) {
-                        let ctor = &ind.ctors[*ctor_idx];
-                        let lmap: BTreeMap<String, Rc<Level>> = ind
-                            .univ_params
-                            .iter()
-                            .cloned()
-                            .zip(ls1.iter().cloned())
-                            .collect();
-
-                        // Start with the packed parameter telescope `[param_0, ..., param_{m-1}]`
-                        // and `cur_eq : pack(p1) ~[Sig_params] pack(p2)` (which IS `eq`!).
-                        let mut specs: Vec<(String, Sort, Rc<Term>)> = ind
-                            .params
-                            .iter()
-                            .map(|p| {
-                                (
-                                    p.name.clone(),
-                                    p.sort.subst(&lmap),
-                                    p.ty.subst_levels(&lmap),
-                                )
-                            })
-                            .collect();
-                        let (mut stage_sorts, mut stage_tys) =
-                            pack_telescope_stages(genv, &[], &specs);
-                        let mut pack1 = pack_left_tuple(p1, &stage_tys);
-                        let mut pack2 = pack_left_tuple(p2, &stage_tys);
-                        let mut cur_eq = eq;
-
-                        let mut new_fields = Vec::with_capacity(fields.len());
-                        let mut env1 = p1.clone();
-                        let mut env2 = p2.clone();
-
-                        for (i, field) in ctor.fields.iter().enumerate() {
-                            let fty_t = field.ty.subst_levels(&lmap);
-                            let fty1 = eval(genv, &env1, &fty_t);
-                            let fty2 = eval(genv, &env2, &fty_t);
-                            let fsort = field.sort.subst(&lmap);
-
-                            // Genuine OTT congruence proof `field_eq : fty1 ~[fsort] fty2`
-                            // via `SubstS` over the current packed telescope!
-                            let pack_sort = stage_sorts.last().unwrap().clone();
-                            let pack_ty = stage_tys.last().unwrap().clone();
-                            let fty_cl = Closure::UnpackTupleEval {
-                                prefix_env: Vec::new(),
-                                arity: specs.len(),
-                                body: fty_t.clone(),
-                            };
-                            let field_eq = make_cong_val(
-                                pack_sort.clone(),
-                                pack_ty.clone(),
-                                fsort.sort_of(),
-                                Rc::new(Val::Sort(fsort.clone())),
-                                fty_cl,
-                                pack1.clone(),
-                                pack2.clone(),
-                                fty1.clone(),
-                                cur_eq.clone(),
-                            );
-
-                            let new_f = match &fsort {
-                                Sort::SProp => {
-                                    // `field_eq : fty1 ~[SProp] fty2 ≡ (fty1 → fty2) ∧ (fty2 → fty1)`
-                                    apply(genv, proj_fst(field_eq), fields[i].clone())
-                                }
-                                Sort::Type(flvl) => {
-                                    eval_cast(genv, flvl, fty1, fty2.clone(), field_eq, fields[i].clone())
-                                }
-                            };
-
-                            // Extend packed telescope for subsequent dependent fields (e.g. `W.sup`)
-                            if i + 1 < ctor.fields.len() {
-                                let next_sort = Sort::sigma_sort(&pack_sort, &fsort);
-                                let next_ty = Rc::new(Val::Sigma {
-                                    name: format!("_f{i}"),
-                                    fst_sort: pack_sort.clone(),
-                                    snd_sort: fsort.clone(),
-                                    fst: pack_ty.clone(),
-                                    snd: Closure::UnpackTupleEval {
-                                        prefix_env: Vec::new(),
-                                        arity: specs.len(),
-                                        body: fty_t.clone(),
-                                    },
-                                });
-                                specs.push((field.name.clone(), fsort.clone(), fty_t));
-                                stage_sorts.push(next_sort.clone());
-                                stage_tys.push(next_ty.clone());
-
-                                pack1 = Rc::new(Val::Pair {
-                                    fst: pack1,
-                                    snd: fields[i].clone(),
-                                    sigma_ty: next_ty.clone(),
-                                });
-                                pack2 = Rc::new(Val::Pair {
-                                    fst: pack2,
-                                    snd: new_f.clone(),
-                                    sigma_ty: next_ty.clone(),
-                                });
-                                let snd_eq = if fsort.is_sprop() {
-                                    Rc::new(Val::TtS)
-                                } else {
-                                    // `cast fty1 fty2 field_eq fields[i] ~[fty2] new_f` holds by `refl new_f`!
-                                    Val::neu(Neutral::Refl {
-                                        ty_sort: fsort,
-                                        ty: fty2,
-                                        val: new_f.clone(),
-                                    })
-                                };
-                                let eq_sig_ty = eval_obs_eq(
-                                    genv,
-                                    &next_sort,
-                                    next_ty,
-                                    pack1.clone(),
-                                    pack2.clone(),
-                                );
-                                cur_eq = Rc::new(Val::Pair {
-                                    fst: cur_eq,
-                                    snd: snd_eq,
-                                    sigma_ty: eq_sig_ty,
-                                });
-                            }
-
-                            env1.push(fields[i].clone());
-                            env2.push(new_f.clone());
-                            new_fields.push(new_f);
-                        }
-                        return Rc::new(Val::Ctor {
-                            ind_name: ind_name.clone(),
-                            ctor_idx: *ctor_idx,
-                            levels: ls2.clone(),
-                            params: p2.clone(),
-                            fields: new_fields,
-                        });
-                    }
-                }
+            if let Some(res) = eval_cast_ind_ctor(genv, n1, ls1, ls2, p1, p2, &eq, &val, fuel)? {
+                return Ok(res);
             }
-            Val::neu(Neutral::Cast {
+            Ok(Val::neu(Neutral::Cast {
                 level: level.clone(),
                 from,
                 to,
                 eq,
                 val,
-            })
+            }))
         }
 
-        // Functions (`Type → Type`): `cast (Π A B) (Π A' B') e f  ⟶  λ x'. cast ... (f (cast ... x'))`
+        // Functions (`Type → Type`)
         (
             Val::Pi {
                 name,
@@ -1800,7 +2023,7 @@ pub fn eval_cast(
                 cod: cod2,
                 ..
             },
-        ) => Rc::new(Val::Lam {
+        ) => Ok(Rc::new(Val::Lam {
             name: name.clone(),
             dom: dom2.clone(),
             body: Closure::CastPi {
@@ -1813,9 +2036,9 @@ pub fn eval_cast(
                 eq,
                 fun: val,
             },
-        }),
+        })),
 
-        // Functions (`SProp → Type`): `cast (P → B) (Q → B') e f  ⟶  λ q. cast ... (f (e.1.1 q))`
+        // Functions (`SProp → Type`)
         (
             Val::Pi {
                 name,
@@ -1831,7 +2054,7 @@ pub fn eval_cast(
                 cod: cod2,
                 ..
             },
-        ) => Rc::new(Val::Lam {
+        ) => Ok(Rc::new(Val::Lam {
             name: name.clone(),
             dom: dom2.clone(),
             body: Closure::CastPiSProp {
@@ -1841,9 +2064,9 @@ pub fn eval_cast(
                 eq,
                 fun: val,
             },
-        }),
+        })),
 
-        // Pairs (`Type × Type`): `cast (Σ A B) (Σ A' B') e p  ⟶  (cast A A' e.1 p.1, cast B B' (e.2 p.1) p.2)`
+        // Pairs (`Type × Type`)
         (
             Val::Sigma {
                 fst_sort: Sort::Type(fst_lvl1),
@@ -1862,24 +2085,31 @@ pub fn eval_cast(
         ) => {
             let fst_lvl = Level::max(fst_lvl1.clone(), fst_lvl2.clone());
             let snd_lvl = Level::max(snd_lvl1.clone(), snd_lvl2.clone());
-            let p1 = proj_fst(val.clone());
-            let p2 = proj_snd(val);
-            let eq1 = proj_fst(eq.clone());
-            let eq2_fn = proj_snd(eq);
-            let new_p1 = eval_cast(genv, &fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
-            let b1 = apply_closure(genv, snd1, p1.clone());
-            let b2 = apply_closure(genv, snd2, new_p1.clone());
-            let eq2 = apply(genv, eq2_fn, p1);
-            let new_p2 = eval_cast(genv, &snd_lvl, b1, b2, eq2, p2);
-            Rc::new(Val::Pair {
+            let p1 = proj_fst(val.clone())?;
+            let p2 = proj_snd(val)?;
+            let eq1 = proj_fst(eq.clone())?;
+            let eq2_fn = proj_snd(eq)?;
+            let new_p1 = eval_cast_with_fuel(
+                genv,
+                &fst_lvl,
+                fst1.clone(),
+                fst2.clone(),
+                eq1,
+                p1.clone(),
+                fuel,
+            )?;
+            let b1 = apply_closure_with_fuel(genv, snd1, p1.clone(), fuel)?;
+            let b2 = apply_closure_with_fuel(genv, snd2, new_p1.clone(), fuel)?;
+            let eq2 = apply_with_fuel(genv, eq2_fn, p1, fuel)?;
+            let new_p2 = eval_cast_with_fuel(genv, &snd_lvl, b1, b2, eq2, p2, fuel)?;
+            Ok(Rc::new(Val::Pair {
                 fst: new_p1,
                 snd: new_p2,
                 sigma_ty: to,
-            })
+            }))
         }
 
-        // Subtypes (`Type × SProp`, i.e. `{x : A // P x}`):
-        // `cast {x:A // P x} {x:B // Q x} e p  ⟶  ⟨cast A B e.1 p.1, (e.2 p.1).1 p.2⟩`
+        // Subtypes (`Type × SProp`, i.e. `{x : A // P x}`)
         (
             Val::Sigma {
                 fst_sort: Sort::Type(fst_lvl1),
@@ -1895,22 +2125,30 @@ pub fn eval_cast(
             },
         ) => {
             let fst_lvl = Level::max(fst_lvl1.clone(), fst_lvl2.clone());
-            let p1 = proj_fst(val.clone());
-            let p2 = proj_snd(val);
-            let eq1 = proj_fst(eq.clone());
-            let eq2_fn = proj_snd(eq);
-            let new_p1 = eval_cast(genv, &fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
-            let eq2 = apply(genv, eq2_fn, p1);
-            let new_p2 = apply(genv, proj_fst(eq2), p2);
-            Rc::new(Val::Pair {
+            let p1 = proj_fst(val.clone())?;
+            let p2 = proj_snd(val)?;
+            let eq1 = proj_fst(eq.clone())?;
+            let eq2_fn = proj_snd(eq)?;
+            let new_p1 = eval_cast_with_fuel(
+                genv,
+                &fst_lvl,
+                fst1.clone(),
+                fst2.clone(),
+                eq1,
+                p1.clone(),
+                fuel,
+            )?;
+            let eq2 = apply_with_fuel(genv, eq2_fn, p1, fuel)?;
+            let eq2_fwd = proj_fst(eq2)?;
+            let new_p2 = apply_with_fuel(genv, eq2_fwd, p2, fuel)?;
+            Ok(Rc::new(Val::Pair {
                 fst: new_p1,
                 snd: new_p2,
                 sigma_ty: to,
-            })
+            }))
         }
 
-        // Pairs (`SProp × Type`):
-        // `cast (Σ h:P, B h) (Σ h:Q, B' h) e p  ⟶  ⟨e.1.1 p.1, cast (B p.1) (B' p1') (e.2 p.1) p.2⟩`
+        // Pairs (`SProp × Type`)
         (
             Val::Sigma {
                 fst_sort: Sort::SProp,
@@ -1926,20 +2164,21 @@ pub fn eval_cast(
             },
         ) => {
             let snd_lvl = Level::max(snd_lvl1.clone(), snd_lvl2.clone());
-            let p1 = proj_fst(val.clone());
-            let p2 = proj_snd(val);
-            let eq1 = proj_fst(eq.clone());
-            let eq2_fn = proj_snd(eq);
-            let new_p1 = apply(genv, proj_fst(eq1), p1.clone());
-            let b1 = apply_closure(genv, snd1, p1.clone());
-            let b2 = apply_closure(genv, snd2, new_p1.clone());
-            let eq2 = apply(genv, eq2_fn, p1);
-            let new_p2 = eval_cast(genv, &snd_lvl, b1, b2, eq2, p2);
-            Rc::new(Val::Pair {
+            let p1 = proj_fst(val.clone())?;
+            let p2 = proj_snd(val)?;
+            let eq1 = proj_fst(eq.clone())?;
+            let eq2_fn = proj_snd(eq)?;
+            let eq1_fwd = proj_fst(eq1)?;
+            let new_p1 = apply_with_fuel(genv, eq1_fwd, p1.clone(), fuel)?;
+            let b1 = apply_closure_with_fuel(genv, snd1, p1.clone(), fuel)?;
+            let b2 = apply_closure_with_fuel(genv, snd2, new_p1.clone(), fuel)?;
+            let eq2 = apply_with_fuel(genv, eq2_fn, p1, fuel)?;
+            let new_p2 = eval_cast_with_fuel(genv, &snd_lvl, b1, b2, eq2, p2, fuel)?;
+            Ok(Rc::new(Val::Pair {
                 fst: new_p1,
                 snd: new_p2,
                 sigma_ty: to,
-            })
+            }))
         }
 
         // Quotients: `cast (Quot A R) (Quot A' R') e ⟦a⟧  ⟶  ⟦cast A A' e.1 a⟧`
@@ -1956,34 +2195,201 @@ pub fn eval_cast(
         ) => {
             if let Val::QuotMk { val: a, .. } = val.as_ref() {
                 let ql = Level::max(ql1.clone(), ql2.clone());
-                let eq_ty = proj_fst(eq);
-                let new_a = eval_cast(genv, &ql, ty1.clone(), ty2.clone(), eq_ty, a.clone());
-                return Rc::new(Val::QuotMk {
+                let eq_ty = proj_fst(eq)?;
+                let new_a =
+                    eval_cast_with_fuel(genv, &ql, ty1.clone(), ty2.clone(), eq_ty, a.clone(), fuel)?;
+                return Ok(Rc::new(Val::QuotMk {
                     level: ql2.clone(),
                     ty: ty2.clone(),
                     rel: rel2.clone(),
                     equiv: equiv2.clone(),
                     val: new_a,
-                });
+                }));
             }
-            Val::neu(Neutral::Cast {
+            Ok(Val::neu(Neutral::Cast {
                 level: level.clone(),
                 from,
                 to,
                 eq,
                 val,
-            })
+            }))
         }
 
         // Neutral / abstract types remain neutral
-        _ => Val::neu(Neutral::Cast {
+        _ => Ok(Val::neu(Neutral::Cast {
             level: level.clone(),
             from,
             to,
             eq,
             val,
-        }),
+        })),
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_cast_ind_ctor(
+    genv: &Environment,
+    n1: &str,
+    ls1: &[Rc<Level>],
+    ls2: &[Rc<Level>],
+    p1: &[Rc<Val>],
+    p2: &[Rc<Val>],
+    eq: &Rc<Val>,
+    val: &Rc<Val>,
+    fuel: &mut Fuel,
+) -> Result<Option<Rc<Val>>, KernelError> {
+    let Val::Ctor {
+        ind_name,
+        ctor_idx,
+        fields,
+        ..
+    } = val.as_ref()
+    else {
+        return Ok(None);
+    };
+    if ind_name != n1 {
+        return Ok(None);
+    }
+    let Some(ind) = genv.get_inductive(n1) else {
+        return Ok(None);
+    };
+    let ctor = ind.ctors.get(*ctor_idx).ok_or_else(|| {
+        KernelError(format!("invalid ctor_idx {ctor_idx} for `{n1}`"))
+    })?;
+    let lmap: BTreeMap<String, Rc<Level>> = ind
+        .univ_params
+        .iter()
+        .cloned()
+        .zip(ls1.iter().cloned())
+        .collect();
+
+    let mut specs: Vec<(String, Sort, Rc<Term>)> = ind
+        .params
+        .iter()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.sort.subst(&lmap),
+                p.ty.subst_levels(&lmap),
+            )
+        })
+        .collect();
+    let (mut stage_sorts, mut stage_tys) = pack_telescope_stages(genv, &[], &specs, fuel)?;
+    let mut pack1 = pack_left_tuple(p1, &stage_tys)?;
+    let mut pack2 = pack_left_tuple(p2, &stage_tys)?;
+    let mut cur_eq = eq.clone();
+
+    let mut new_fields = Vec::with_capacity(fields.len());
+    let mut env1 = p1.to_vec();
+    let mut env2 = p2.to_vec();
+
+    for (i, field) in ctor.fields.iter().enumerate() {
+        let fval = fields.get(i).ok_or_else(|| {
+            KernelError(format!("constructor `{}` arity mismatch", ctor.name))
+        })?;
+        let fty_t = field.ty.subst_levels(&lmap);
+        let fty1 = eval_with_fuel(genv, &env1, &fty_t, fuel)?;
+        let fty2 = eval_with_fuel(genv, &env2, &fty_t, fuel)?;
+        let fsort = field.sort.subst(&lmap);
+
+        let pack_sort = stage_sorts
+            .last()
+            .ok_or_else(|| KernelError("empty stage sorts".to_string()))?
+            .clone();
+        let pack_ty = stage_tys
+            .last()
+            .ok_or_else(|| KernelError("empty stage types".to_string()))?
+            .clone();
+        let fty_cl = Closure::UnpackTupleEval {
+            prefix_env: Vec::new(),
+            arity: specs.len(),
+            body: fty_t.clone(),
+        };
+        let field_eq = make_cong_val(
+            pack_sort.clone(),
+            pack_ty.clone(),
+            fsort.sort_of(),
+            Rc::new(Val::Sort(fsort.clone())),
+            fty_cl,
+            pack1.clone(),
+            pack2.clone(),
+            fty1.clone(),
+            cur_eq.clone(),
+        );
+
+        let new_f = match &fsort {
+            Sort::SProp => {
+                let fwd = proj_fst(field_eq)?;
+                apply_with_fuel(genv, fwd, fval.clone(), fuel)?
+            }
+            Sort::Type(flvl) => {
+                eval_cast_with_fuel(genv, flvl, fty1, fty2.clone(), field_eq, fval.clone(), fuel)?
+            }
+        };
+
+        if i + 1 < ctor.fields.len() {
+            let next_sort = Sort::sigma_sort(&pack_sort, &fsort);
+            let next_ty = Rc::new(Val::Sigma {
+                name: format!("_f{i}"),
+                fst_sort: pack_sort.clone(),
+                snd_sort: fsort.clone(),
+                fst: pack_ty.clone(),
+                snd: Closure::UnpackTupleEval {
+                    prefix_env: Vec::new(),
+                    arity: specs.len(),
+                    body: fty_t.clone(),
+                },
+            });
+            specs.push((field.name.clone(), fsort.clone(), fty_t));
+            stage_sorts.push(next_sort.clone());
+            stage_tys.push(next_ty.clone());
+
+            pack1 = Rc::new(Val::Pair {
+                fst: pack1,
+                snd: fval.clone(),
+                sigma_ty: next_ty.clone(),
+            });
+            pack2 = Rc::new(Val::Pair {
+                fst: pack2,
+                snd: new_f.clone(),
+                sigma_ty: next_ty.clone(),
+            });
+            let snd_eq = if fsort.is_sprop() {
+                Rc::new(Val::TtS)
+            } else {
+                Val::neu(Neutral::Refl {
+                    ty_sort: fsort,
+                    ty: fty2,
+                    val: new_f.clone(),
+                })
+            };
+            let eq_sig_ty = eval_obs_eq_with_fuel(
+                genv,
+                &next_sort,
+                next_ty,
+                pack1.clone(),
+                pack2.clone(),
+                fuel,
+            )?;
+            cur_eq = Rc::new(Val::Pair {
+                fst: cur_eq,
+                snd: snd_eq,
+                sigma_ty: eq_sig_ty,
+            });
+        }
+
+        env1.push(fval.clone());
+        env2.push(new_f.clone());
+        new_fields.push(new_f);
+    }
+    Ok(Some(Rc::new(Val::Ctor {
+        ind_name: ind_name.clone(),
+        ctor_idx: *ctor_idx,
+        levels: ls2.to_vec(),
+        params: p2.to_vec(),
+        fields: new_fields,
+    })))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1998,11 +2404,12 @@ fn eval_quot_rec(
     on_mk: Rc<Val>,
     resp: Rc<Val>,
     scrut: Rc<Val>,
-) -> Rc<Val> {
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match scrut.as_ref() {
-        // β-reduction: `Quot.rec P f resp ⟦a⟧ ⟶ f a`
-        Val::QuotMk { val, .. } => apply(genv, on_mk, val.clone()),
-        Val::Neutral(n) => Val::neu(Neutral::QuotRec {
+        Val::QuotMk { val, .. } => apply_with_fuel(genv, on_mk, val.clone(), fuel),
+        Val::Neutral(n) => Ok(Val::neu(Neutral::QuotRec {
             level: level.clone(),
             ty,
             rel,
@@ -2012,8 +2419,10 @@ fn eval_quot_rec(
             on_mk,
             resp,
             scrut: n.clone(),
-        }),
-        _ => panic!("NbE QuotRec on non-quotient value: {scrut:?}"),
+        })),
+        _ => Err(KernelError(
+            "NbE QuotRec: scrutinee is neither a quotient element nor neutral".to_string(),
+        )),
     }
 }
 
@@ -2027,9 +2436,10 @@ fn eval_ind_rec(
     motive: Rc<Val>,
     branches: Vec<Rc<Val>>,
     scrut: Rc<Val>,
-) -> Rc<Val> {
+    fuel: &mut Fuel,
+) -> Result<Rc<Val>, KernelError> {
+    fuel.tick()?;
     match scrut.as_ref() {
-        // ι-reduction: apply `branches[ctor_idx]` to fields and recursive calls
         Val::Ctor {
             ind_name: cn,
             ctor_idx,
@@ -2038,19 +2448,29 @@ fn eval_ind_rec(
         } if cn == ind_name => {
             let ind = genv
                 .get_inductive(ind_name)
-                .expect("Inductive missing in env");
+                .ok_or_else(|| KernelError(format!("unknown inductive `{ind_name}` in IndRec")))?;
+            let ctor = ind.ctors.get(*ctor_idx).ok_or_else(|| {
+                KernelError(format!("invalid constructor index {ctor_idx} for `{ind_name}`"))
+            })?;
             let lmap: BTreeMap<String, Rc<Level>> = ind
                 .univ_params
                 .iter()
                 .cloned()
                 .zip(levels.iter().cloned())
                 .collect();
-            let ctor = &ind.ctors[*ctor_idx];
-            let mut acc = branches[*ctor_idx].clone();
+            let mut acc = branches
+                .get(*ctor_idx)
+                .ok_or_else(|| KernelError(format!("missing branch {ctor_idx} for `{ind_name}`")))?
+                .clone();
             let mut fenv = params.clone();
             for (i, field) in ctor.fields.iter().enumerate() {
-                let fv = fields[i].clone();
-                acc = apply(genv, acc, fv.clone());
+                let fv = fields
+                    .get(i)
+                    .ok_or_else(|| {
+                        KernelError(format!("constructor `{}` field count mismatch", ctor.name))
+                    })?
+                    .clone();
+                acc = apply_with_fuel(genv, acc, fv.clone(), fuel)?;
                 match &field.rec_shape {
                     RecShape::NonRec => {}
                     RecShape::Rec(doms) if doms.is_empty() => {
@@ -2063,17 +2483,17 @@ fn eval_ind_rec(
                             motive.clone(),
                             branches.clone(),
                             fv.clone(),
-                        );
-                        acc = apply(genv, acc, ih);
+                            fuel,
+                        )?;
+                        acc = apply_with_fuel(genv, acc, ih, fuel)?;
                     }
                     RecShape::Rec(doms) => {
-                        // Higher-order IH: `λ (z_1 : D_1) ... (z_k : D_k), eval_ind_rec(..., fv z_1 ... z_k)`
                         let inst_doms: Vec<(String, Rc<Term>)> = doms
                             .iter()
                             .map(|(zn, _, zt)| (zn.clone(), zt.subst_levels(&lmap)))
                             .collect();
                         let (first_name, first_dom_t) = &inst_doms[0];
-                        let first_dom_v = eval(genv, &fenv, first_dom_t);
+                        let first_dom_v = eval_with_fuel(genv, &fenv, first_dom_t, fuel)?;
                         let ih = Rc::new(Val::Lam {
                             name: first_name.clone(),
                             dom: first_dom_v,
@@ -2089,14 +2509,14 @@ fn eval_ind_rec(
                                 dom_env: fenv.clone(),
                             },
                         });
-                        acc = apply(genv, acc, ih);
+                        acc = apply_with_fuel(genv, acc, ih, fuel)?;
                     }
                 }
                 fenv.push(fv);
             }
-            acc
+            Ok(acc)
         }
-        Val::Neutral(n) => Val::neu(Neutral::IndRec {
+        Val::Neutral(n) => Ok(Val::neu(Neutral::IndRec {
             ind_name: ind_name.to_string(),
             levels: levels.to_vec(),
             motive_sort: motive_sort.clone(),
@@ -2104,16 +2524,26 @@ fn eval_ind_rec(
             motive,
             branches,
             scrut: n.clone(),
-        }),
-        _ => panic!("NbE IndRec ({ind_name}) on non-constructor value: {scrut:?}"),
+        })),
+        _ => Err(KernelError(format!(
+            "NbE IndRec (`{ind_name}`): scrutinee is neither a matching constructor nor neutral"
+        ))),
     }
 }
 
+// ==================== Quotation (Panic-Free & Fuel-Bounded) ====================
+
 /// Quote a semantic `Val` back to a core `Term` at de Bruijn level `lvl`.
-pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
+pub fn quote_with_fuel(
+    genv: &Environment,
+    lvl: Lvl,
+    val: &Val,
+    fuel: &mut Fuel,
+) -> Result<Rc<Term>, KernelError> {
+    fuel.tick()?;
     match val {
-        Val::Neutral(n) => quote_neutral(genv, lvl, n),
-        Val::Sort(s) => Term::sort(s.clone()),
+        Val::Neutral(n) => quote_neutral(genv, lvl, n, fuel),
+        Val::Sort(s) => Ok(Term::sort(s.clone())),
         Val::Pi {
             name,
             dom_sort,
@@ -2121,16 +2551,22 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
             dom,
             cod,
         } => {
-            let dom_t = quote(genv, lvl, dom);
-            let cod_v = apply_closure(genv, cod, Val::var(lvl));
-            let cod_t = quote(genv, lvl + 1, &cod_v);
-            Term::pi(name.clone(), dom_sort.clone(), cod_sort.clone(), dom_t, cod_t)
+            let dom_t = quote_with_fuel(genv, lvl, dom, fuel)?;
+            let cod_v = apply_closure_with_fuel(genv, cod, Val::var(lvl), fuel)?;
+            let cod_t = quote_with_fuel(genv, lvl + 1, &cod_v, fuel)?;
+            Ok(Term::pi(
+                name.clone(),
+                dom_sort.clone(),
+                cod_sort.clone(),
+                dom_t,
+                cod_t,
+            ))
         }
         Val::Lam { name, dom, body } => {
-            let dom_t = quote(genv, lvl, dom);
-            let body_v = apply_closure(genv, body, Val::var(lvl));
-            let body_t = quote(genv, lvl + 1, &body_v);
-            Term::lam(name.clone(), dom_t, body_t)
+            let dom_t = quote_with_fuel(genv, lvl, dom, fuel)?;
+            let body_v = apply_closure_with_fuel(genv, body, Val::var(lvl), fuel)?;
+            let body_t = quote_with_fuel(genv, lvl + 1, &body_v, fuel)?;
+            Ok(Term::lam(name.clone(), dom_t, body_t))
         }
         Val::Sigma {
             name,
@@ -2139,49 +2575,49 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
             fst,
             snd,
         } => {
-            let fst_t = quote(genv, lvl, fst);
-            let snd_v = apply_closure(genv, snd, Val::var(lvl));
-            let snd_t = quote(genv, lvl + 1, &snd_v);
-            Term::sigma(
+            let fst_t = quote_with_fuel(genv, lvl, fst, fuel)?;
+            let snd_v = apply_closure_with_fuel(genv, snd, Val::var(lvl), fuel)?;
+            let snd_t = quote_with_fuel(genv, lvl + 1, &snd_v, fuel)?;
+            Ok(Term::sigma(
                 name.clone(),
                 fst_sort.clone(),
                 snd_sort.clone(),
                 fst_t,
                 snd_t,
-            )
+            ))
         }
-        Val::Pair { fst, snd, sigma_ty } => Rc::new(Term::Pair {
-            fst: quote(genv, lvl, fst),
-            snd: quote(genv, lvl, snd),
-            sigma_ty: quote(genv, lvl, sigma_ty),
-        }),
-        Val::UnitS => Rc::new(Term::UnitS),
-        Val::TtS => Rc::new(Term::TtS),
-        Val::EmptyS => Rc::new(Term::EmptyS),
+        Val::Pair { fst, snd, sigma_ty } => Ok(Rc::new(Term::Pair {
+            fst: quote_with_fuel(genv, lvl, fst, fuel)?,
+            snd: quote_with_fuel(genv, lvl, snd, fuel)?,
+            sigma_ty: quote_with_fuel(genv, lvl, sigma_ty, fuel)?,
+        })),
+        Val::UnitS => Ok(Rc::new(Term::UnitS)),
+        Val::TtS => Ok(Rc::new(Term::TtS)),
+        Val::EmptyS => Ok(Rc::new(Term::EmptyS)),
         Val::Quot {
             level,
             ty,
             rel,
             equiv,
-        } => Rc::new(Term::Quot {
+        } => Ok(Rc::new(Term::Quot {
             level: level.clone(),
-            ty: quote(genv, lvl, ty),
-            rel: quote(genv, lvl, rel),
-            equiv: quote(genv, lvl, equiv),
-        }),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            rel: quote_with_fuel(genv, lvl, rel, fuel)?,
+            equiv: quote_with_fuel(genv, lvl, equiv, fuel)?,
+        })),
         Val::QuotMk {
             level,
             ty,
             rel,
             equiv,
             val,
-        } => Rc::new(Term::QuotMk {
+        } => Ok(Rc::new(Term::QuotMk {
             level: level.clone(),
-            ty: quote(genv, lvl, ty),
-            rel: quote(genv, lvl, rel),
-            equiv: quote(genv, lvl, equiv),
-            val: quote(genv, lvl, val),
-        }),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            rel: quote_with_fuel(genv, lvl, rel, fuel)?,
+            equiv: quote_with_fuel(genv, lvl, equiv, fuel)?,
+            val: quote_with_fuel(genv, lvl, val, fuel)?,
+        })),
         Val::Ind {
             name,
             levels,
@@ -2189,18 +2625,18 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
         } => {
             let mut t = Term::cnst(name.clone(), levels.clone());
             for p in params {
-                t = Term::app(t, quote(genv, lvl, p));
+                t = Term::app(t, quote_with_fuel(genv, lvl, p, fuel)?);
             }
-            t
+            Ok(t)
         }
         Val::PartialInd {
             name, levels, args, ..
         } => {
             let mut t = Term::cnst(name.clone(), levels.clone());
             for a in args {
-                t = Term::app(t, quote(genv, lvl, a));
+                t = Term::app(t, quote_with_fuel(genv, lvl, a, fuel)?);
             }
-            t
+            Ok(t)
         }
         Val::Ctor {
             ind_name,
@@ -2211,16 +2647,16 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
         } => {
             let ctor_name = genv
                 .get_inductive(ind_name)
-                .map(|ind| ind.ctors[*ctor_idx].name.clone())
+                .and_then(|ind| ind.ctors.get(*ctor_idx).map(|c| c.name.clone()))
                 .unwrap_or_else(|| format!("{ind_name}.ctor{ctor_idx}"));
             let mut t = Term::cnst(ctor_name, levels.clone());
             for p in params {
-                t = Term::app(t, quote(genv, lvl, p));
+                t = Term::app(t, quote_with_fuel(genv, lvl, p, fuel)?);
             }
             for f in fields {
-                t = Term::app(t, quote(genv, lvl, f));
+                t = Term::app(t, quote_with_fuel(genv, lvl, f, fuel)?);
             }
-            t
+            Ok(t)
         }
         Val::PartialCtor {
             ind_name,
@@ -2231,50 +2667,60 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
         } => {
             let ctor_name = genv
                 .get_inductive(ind_name)
-                .map(|ind| ind.ctors[*ctor_idx].name.clone())
+                .and_then(|ind| ind.ctors.get(*ctor_idx).map(|c| c.name.clone()))
                 .unwrap_or_else(|| format!("{ind_name}.ctor{ctor_idx}"));
             let mut t = Term::cnst(ctor_name, levels.clone());
             for a in args {
-                t = Term::app(t, quote(genv, lvl, a));
+                t = Term::app(t, quote_with_fuel(genv, lvl, a, fuel)?);
             }
-            t
+            Ok(t)
         }
     }
 }
 
-fn quote_neutral(genv: &Environment, lvl: Lvl, neu: &Neutral) -> Rc<Term> {
+fn quote_neutral(
+    genv: &Environment,
+    lvl: Lvl,
+    neu: &Neutral,
+    fuel: &mut Fuel,
+) -> Result<Rc<Term>, KernelError> {
+    fuel.tick()?;
     match neu {
         Neutral::Var(l) => {
-            assert!(
-                lvl > *l,
-                "NbE quote: de Bruijn level {l} out of scope (current lvl {lvl})"
-            );
-            Term::var(lvl - *l - 1)
+            if lvl <= *l {
+                return Err(KernelError(format!(
+                    "NbE quote: de Bruijn level {l} out of scope (current lvl {lvl})"
+                )));
+            }
+            Ok(Term::var(lvl - *l - 1))
         }
-        Neutral::Const(n, ls) => Term::cnst(n.clone(), ls.clone()),
-        Neutral::App(f, a) => Term::app(quote_neutral(genv, lvl, f), quote(genv, lvl, a)),
-        Neutral::Fst(p) => Rc::new(Term::Fst(quote_neutral(genv, lvl, p))),
-        Neutral::Snd(p) => Rc::new(Term::Snd(quote_neutral(genv, lvl, p))),
-        Neutral::Exfalso { target_ty, proof } => Rc::new(Term::Exfalso {
-            target_ty: quote(genv, lvl, target_ty),
-            proof: quote(genv, lvl, proof),
-        }),
+        Neutral::Const(n, ls) => Ok(Term::cnst(n.clone(), ls.clone())),
+        Neutral::App(f, a) => Ok(Term::app(
+            quote_neutral(genv, lvl, f, fuel)?,
+            quote_with_fuel(genv, lvl, a, fuel)?,
+        )),
+        Neutral::Fst(p) => Ok(Rc::new(Term::Fst(quote_neutral(genv, lvl, p, fuel)?))),
+        Neutral::Snd(p) => Ok(Rc::new(Term::Snd(quote_neutral(genv, lvl, p, fuel)?))),
+        Neutral::Exfalso { target_ty, proof } => Ok(Rc::new(Term::Exfalso {
+            target_ty: quote_with_fuel(genv, lvl, target_ty, fuel)?,
+            proof: quote_with_fuel(genv, lvl, proof, fuel)?,
+        })),
         Neutral::ObsEq {
             ty_sort,
             ty,
             lhs,
             rhs,
-        } => Rc::new(Term::ObsEq {
+        } => Ok(Rc::new(Term::ObsEq {
             ty_sort: ty_sort.clone(),
-            ty: quote(genv, lvl, ty),
-            lhs: quote(genv, lvl, lhs),
-            rhs: quote(genv, lvl, rhs),
-        }),
-        Neutral::Refl { ty_sort, ty, val } => Rc::new(Term::Refl {
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            lhs: quote_with_fuel(genv, lvl, lhs, fuel)?,
+            rhs: quote_with_fuel(genv, lvl, rhs, fuel)?,
+        })),
+        Neutral::Refl { ty_sort, ty, val } => Ok(Rc::new(Term::Refl {
             ty_sort: ty_sort.clone(),
-            ty: quote(genv, lvl, ty),
-            val: quote(genv, lvl, val),
-        }),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            val: quote_with_fuel(genv, lvl, val, fuel)?,
+        })),
         Neutral::SubstS {
             ty_sort,
             ty,
@@ -2283,39 +2729,39 @@ fn quote_neutral(genv: &Environment, lvl: Lvl, neu: &Neutral) -> Rc<Term> {
             rhs,
             eq,
             proof,
-        } => Rc::new(Term::SubstS {
+        } => Ok(Rc::new(Term::SubstS {
             ty_sort: ty_sort.clone(),
-            ty: quote(genv, lvl, ty),
-            motive: quote(genv, lvl, motive),
-            lhs: quote(genv, lvl, lhs),
-            rhs: quote(genv, lvl, rhs),
-            eq: quote(genv, lvl, eq),
-            proof: quote(genv, lvl, proof),
-        }),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            motive: quote_with_fuel(genv, lvl, motive, fuel)?,
+            lhs: quote_with_fuel(genv, lvl, lhs, fuel)?,
+            rhs: quote_with_fuel(genv, lvl, rhs, fuel)?,
+            eq: quote_with_fuel(genv, lvl, eq, fuel)?,
+            proof: quote_with_fuel(genv, lvl, proof, fuel)?,
+        })),
         Neutral::Cast {
             level,
             from,
             to,
             eq,
             val,
-        } => Rc::new(Term::Cast {
+        } => Ok(Rc::new(Term::Cast {
             level: level.clone(),
-            from: quote(genv, lvl, from),
-            to: quote(genv, lvl, to),
-            eq: quote(genv, lvl, eq),
-            val: quote(genv, lvl, val),
-        }),
+            from: quote_with_fuel(genv, lvl, from, fuel)?,
+            to: quote_with_fuel(genv, lvl, to, fuel)?,
+            eq: quote_with_fuel(genv, lvl, eq, fuel)?,
+            val: quote_with_fuel(genv, lvl, val, fuel)?,
+        })),
         Neutral::CastRefl {
             level,
             ty,
             eq,
             val,
-        } => Rc::new(Term::CastRefl {
+        } => Ok(Rc::new(Term::CastRefl {
             level: level.clone(),
-            ty: quote(genv, lvl, ty),
-            eq: quote(genv, lvl, eq),
-            val: quote(genv, lvl, val),
-        }),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            eq: quote_with_fuel(genv, lvl, eq, fuel)?,
+            val: quote_with_fuel(genv, lvl, val, fuel)?,
+        })),
         Neutral::QuotRec {
             level,
             ty,
@@ -2326,17 +2772,17 @@ fn quote_neutral(genv: &Environment, lvl: Lvl, neu: &Neutral) -> Rc<Term> {
             on_mk,
             resp,
             scrut,
-        } => Rc::new(Term::QuotRec {
+        } => Ok(Rc::new(Term::QuotRec {
             level: level.clone(),
-            ty: quote(genv, lvl, ty),
-            rel: quote(genv, lvl, rel),
-            equiv: quote(genv, lvl, equiv),
+            ty: quote_with_fuel(genv, lvl, ty, fuel)?,
+            rel: quote_with_fuel(genv, lvl, rel, fuel)?,
+            equiv: quote_with_fuel(genv, lvl, equiv, fuel)?,
             motive_sort: motive_sort.clone(),
-            motive: quote(genv, lvl, motive),
-            on_mk: quote(genv, lvl, on_mk),
-            resp: quote(genv, lvl, resp),
-            scrut: quote_neutral(genv, lvl, scrut),
-        }),
+            motive: quote_with_fuel(genv, lvl, motive, fuel)?,
+            on_mk: quote_with_fuel(genv, lvl, on_mk, fuel)?,
+            resp: quote_with_fuel(genv, lvl, resp, fuel)?,
+            scrut: quote_neutral(genv, lvl, scrut, fuel)?,
+        })),
         Neutral::IndRec {
             ind_name,
             levels,
@@ -2345,47 +2791,44 @@ fn quote_neutral(genv: &Environment, lvl: Lvl, neu: &Neutral) -> Rc<Term> {
             motive,
             branches,
             scrut,
-        } => Rc::new(Term::IndRec {
-            ind_name: ind_name.clone(),
-            levels: levels.clone(),
-            motive_sort: motive_sort.clone(),
-            params: params.iter().map(|p| quote(genv, lvl, p)).collect(),
-            motive: quote(genv, lvl, motive),
-            branches: branches.iter().map(|b| quote(genv, lvl, b)).collect(),
-            scrut: quote_neutral(genv, lvl, scrut),
-        }),
+        } => {
+            let mut qparams = Vec::with_capacity(params.len());
+            for p in params {
+                qparams.push(quote_with_fuel(genv, lvl, p, fuel)?);
+            }
+            let mut qbranches = Vec::with_capacity(branches.len());
+            for b in branches {
+                qbranches.push(quote_with_fuel(genv, lvl, b, fuel)?);
+            }
+            Ok(Rc::new(Term::IndRec {
+                ind_name: ind_name.clone(),
+                levels: levels.clone(),
+                motive_sort: motive_sort.clone(),
+                params: qparams,
+                motive: quote_with_fuel(genv, lvl, motive, fuel)?,
+                branches: qbranches,
+                scrut: quote_neutral(genv, lvl, scrut, fuel)?,
+            }))
+        }
     }
 }
 
-/// Determine whether a semantic type `ty` lives in `SProp`.
-pub fn is_sprop_type(genv: &Environment, var_types: &[Rc<Val>], ty: &Val) -> bool {
-    match ty {
-        Val::UnitS | Val::EmptyS => true,
-        Val::Pi { cod_sort, .. } => cod_sort.is_sprop(),
-        Val::Sigma {
-            fst_sort, snd_sort, ..
-        } => fst_sort.is_sprop() && snd_sort.is_sprop(),
-        Val::Ind { name, .. } => genv
-            .get_inductive(name)
-            .map(|ind| ind.sort.is_sprop())
-            .unwrap_or(false),
-        Val::Neutral(n) => neutral_is_sprop_type(genv, var_types, n),
-        _ => false,
-    }
-}
+// ==================== Neutral Type Inference & Conversion Checking ====================
 
 /// Infer the exact semantic type of ANY neutral value `n` in `var_types`.
-/// Covers all 13 `Neutral` variants (including `Fst`, `Snd`, `IndRec`, `QuotRec`, `Cast`, and
-/// dependent `App` using the REAL argument `a`!).
-pub fn infer_neutral_ty(
+pub fn infer_neutral_ty_with_fuel(
     genv: &Environment,
     var_types: &[Rc<Val>],
     n: &Neutral,
-) -> Option<Rc<Val>> {
+    fuel: &mut Fuel,
+) -> Result<Option<Rc<Val>>, KernelError> {
+    fuel.tick()?;
     match n {
-        Neutral::Var(lvl) => var_types.get(*lvl).cloned(),
+        Neutral::Var(lvl) => Ok(var_types.get(*lvl).cloned()),
         Neutral::Const(name, levels) => {
-            let entry = genv.get(name)?;
+            let Some(entry) = genv.get(name) else {
+                return Ok(None);
+            };
             let (univ_params, ty) = match entry {
                 DeclEntry::Def {
                     univ_params, ty, ..
@@ -2402,147 +2845,201 @@ pub fn infer_neutral_ty(
                 } => (univ_params.clone(), ty.clone()),
             };
             if univ_params.len() != levels.len() {
-                return None;
+                return Ok(None);
             }
             let lmap: BTreeMap<String, Rc<Level>> = univ_params
                 .into_iter()
                 .zip(levels.iter().cloned())
                 .collect();
-            Some(eval(genv, &[], &ty.subst_levels(&lmap)))
+            Ok(Some(eval_with_fuel(
+                genv,
+                &[],
+                &ty.subst_levels(&lmap),
+                fuel,
+            )?))
         }
         Neutral::App(f, a) => {
-            let f_ty = infer_neutral_ty(genv, var_types, f)?;
+            let Some(f_ty) = infer_neutral_ty_with_fuel(genv, var_types, f, fuel)? else {
+                return Ok(None);
+            };
             match f_ty.as_ref() {
-                Val::Pi { cod, .. } => Some(apply_closure(genv, cod, a.clone())),
-                _ => None,
+                Val::Pi { cod, .. } => Ok(Some(apply_closure_with_fuel(
+                    genv,
+                    cod,
+                    a.clone(),
+                    fuel,
+                )?)),
+                _ => Ok(None),
             }
         }
         Neutral::Fst(p) => {
-            let p_ty = infer_neutral_ty(genv, var_types, p)?;
+            let Some(p_ty) = infer_neutral_ty_with_fuel(genv, var_types, p, fuel)? else {
+                return Ok(None);
+            };
             match p_ty.as_ref() {
-                Val::Sigma { fst, .. } => Some(fst.clone()),
-                _ => None,
+                Val::Sigma { fst, .. } => Ok(Some(fst.clone())),
+                _ => Ok(None),
             }
         }
         Neutral::Snd(p) => {
-            let p_ty = infer_neutral_ty(genv, var_types, p)?;
+            let Some(p_ty) = infer_neutral_ty_with_fuel(genv, var_types, p, fuel)? else {
+                return Ok(None);
+            };
             match p_ty.as_ref() {
                 Val::Sigma { snd, .. } => {
                     let p1 = Val::neu(Neutral::Fst(p.clone()));
-                    Some(apply_closure(genv, snd, p1))
+                    Ok(Some(apply_closure_with_fuel(genv, snd, p1, fuel)?))
                 }
-                _ => None,
+                _ => Ok(None),
             }
         }
-        Neutral::Exfalso { target_ty, .. } => Some(target_ty.clone()),
-        Neutral::ObsEq { .. } => Some(Rc::new(Val::Sort(Sort::SProp))),
-        Neutral::Refl { ty_sort, ty, val } => Some(eval_obs_eq(
+        Neutral::Exfalso { target_ty, .. } => Ok(Some(target_ty.clone())),
+        Neutral::ObsEq { .. } => Ok(Some(Rc::new(Val::Sort(Sort::SProp)))),
+        Neutral::Refl { ty_sort, ty, val } => Ok(Some(eval_obs_eq_with_fuel(
             genv,
             ty_sort,
             ty.clone(),
             val.clone(),
             val.clone(),
-        )),
-        Neutral::SubstS { motive, rhs, .. } => Some(apply(genv, motive.clone(), rhs.clone())),
-        Neutral::Cast { to, .. } => Some(to.clone()),
+            fuel,
+        )?)),
+        Neutral::SubstS { motive, rhs, .. } => Ok(Some(apply_with_fuel(
+            genv,
+            motive.clone(),
+            rhs.clone(),
+            fuel,
+        )?)),
+        Neutral::Cast { to, .. } => Ok(Some(to.clone())),
         Neutral::CastRefl {
             level,
             ty,
             eq,
             val,
         } => {
-            let casted = eval_cast(genv, level, ty.clone(), ty.clone(), eq.clone(), val.clone());
-            Some(eval_obs_eq(
+            let casted = eval_cast_with_fuel(
+                genv,
+                level,
+                ty.clone(),
+                ty.clone(),
+                eq.clone(),
+                val.clone(),
+                fuel,
+            )?;
+            Ok(Some(eval_obs_eq_with_fuel(
                 genv,
                 &Sort::Type(level.clone()),
                 ty.clone(),
                 casted,
                 val.clone(),
-            ))
+                fuel,
+            )?))
         }
         Neutral::QuotRec { motive, scrut, .. } | Neutral::IndRec { motive, scrut, .. } => {
-            Some(apply(genv, motive.clone(), Rc::new(Val::Neutral(scrut.clone()))))
+            Ok(Some(apply_with_fuel(
+                genv,
+                motive.clone(),
+                Rc::new(Val::Neutral(scrut.clone())),
+                fuel,
+            )?))
         }
     }
 }
 
-fn neutral_is_sprop_type(genv: &Environment, var_types: &[Rc<Val>], n: &Neutral) -> bool {
-    matches!(
-        infer_neutral_ty(genv, var_types, n).as_deref(),
-        Some(Val::Sort(Sort::SProp))
-    )
+/// Determine whether a semantic type `ty` lives in `SProp`.
+pub fn is_sprop_type_with_fuel(
+    genv: &Environment,
+    var_types: &[Rc<Val>],
+    ty: &Val,
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
+    fuel.tick()?;
+    match ty {
+        Val::UnitS | Val::EmptyS => Ok(true),
+        Val::Pi { cod_sort, .. } => Ok(cod_sort.is_sprop()),
+        Val::Sigma {
+            fst_sort, snd_sort, ..
+        } => Ok(fst_sort.is_sprop() && snd_sort.is_sprop()),
+        Val::Ind { name, .. } => Ok(genv
+            .get_inductive(name)
+            .map(|ind| ind.sort.is_sprop())
+            .unwrap_or(false)),
+        Val::Neutral(n) => Ok(matches!(
+            infer_neutral_ty_with_fuel(genv, var_types, n, fuel)?.as_deref(),
+            Some(Val::Sort(Sort::SProp))
+        )),
+        _ => Ok(false),
+    }
 }
 
 /// Type-directed conversion checking with **definitional `SProp` proof irrelevance** and **η-conversion**.
-pub fn conv_typed(
+pub fn conv_typed_with_fuel(
     genv: &Environment,
     lvl: Lvl,
     var_types: &[Rc<Val>],
     ty: &Val,
     v1: &Val,
     v2: &Val,
-) -> bool {
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
+    fuel.tick()?;
     // DEFINITIONAL PROOF IRRELEVANCE: any two inhabitants of an `SProp` are equal!
-    if is_sprop_type(genv, var_types, ty) {
-        return true;
+    if is_sprop_type_with_fuel(genv, var_types, ty, fuel)? {
+        return Ok(true);
     }
 
     match ty {
         // η-conversion for functions
         Val::Pi { dom, cod, .. } => {
             let x = Val::var(lvl);
-            let cod_x = apply_closure(genv, cod, x.clone());
-            let app1 = apply(genv, Rc::new(v1.clone()), x.clone());
-            let app2 = apply(genv, Rc::new(v2.clone()), x);
+            let cod_x = apply_closure_with_fuel(genv, cod, x.clone(), fuel)?;
+            let app1 = apply_with_fuel(genv, Rc::new(v1.clone()), x.clone(), fuel)?;
+            let app2 = apply_with_fuel(genv, Rc::new(v2.clone()), x, fuel)?;
             let mut next_types = var_types.to_vec();
             next_types.push(dom.clone());
-            conv_typed(genv, lvl + 1, &next_types, &cod_x, &app1, &app2)
+            conv_typed_with_fuel(genv, lvl + 1, &next_types, &cod_x, &app1, &app2, fuel)
         }
         // η-conversion for pairs (including subtypes `{x : A // P x}`!)
         Val::Sigma { fst, snd, .. } => {
-            let a1 = proj_fst(Rc::new(v1.clone()));
-            let a2 = proj_fst(Rc::new(v2.clone()));
-            if !conv_typed(genv, lvl, var_types, fst, &a1, &a2) {
-                return false;
+            let a1 = proj_fst(Rc::new(v1.clone()))?;
+            let a2 = proj_fst(Rc::new(v2.clone()))?;
+            if !conv_typed_with_fuel(genv, lvl, var_types, fst, &a1, &a2, fuel)? {
+                return Ok(false);
             }
-            let b_ty = apply_closure(genv, snd, a1);
-            let b1 = proj_snd(Rc::new(v1.clone()));
-            let b2 = proj_snd(Rc::new(v2.clone()));
-            conv_typed(genv, lvl, var_types, &b_ty, &b1, &b2)
+            let b_ty = apply_closure_with_fuel(genv, snd, a1, fuel)?;
+            let b1 = proj_snd(Rc::new(v1.clone()))?;
+            let b2 = proj_snd(Rc::new(v2.clone()))?;
+            conv_typed_with_fuel(genv, lvl, var_types, &b_ty, &b1, &b2, fuel)
         }
-        _ => conv_val(genv, lvl, var_types, v1, v2, false),
+        _ => conv_val_with_fuel(genv, lvl, var_types, v1, v2, false, fuel),
     }
 }
 
 /// Check subtyping / cumulativity between two types (`v1 <= v2`).
-pub fn conv_subtype(
+pub fn conv_subtype_with_fuel(
     genv: &Environment,
     lvl: Lvl,
     var_types: &[Rc<Val>],
     v1: &Val,
     v2: &Val,
-) -> bool {
-    conv_val(genv, lvl, var_types, v1, v2, true)
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
+    conv_val_with_fuel(genv, lvl, var_types, v1, v2, true, fuel)
 }
 
-/// Structural conversion (with optional cumulativity for sorts/Pi codomains).
-pub fn conv_val(
+/// Structural conversion (with optional cumulativity for sorts, Pi, Sigma, and Quot).
+pub fn conv_val_with_fuel(
     genv: &Environment,
     lvl: Lvl,
     var_types: &[Rc<Val>],
     v1: &Val,
     v2: &Val,
     allow_cumul: bool,
-) -> bool {
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
+    fuel.tick()?;
     match (v1, v2) {
-        (Val::Sort(s1), Val::Sort(s2)) => {
-            if allow_cumul {
-                s1.leq(s2)
-            } else {
-                s1 == s2
-            }
-        }
-        (Val::UnitS, Val::UnitS) | (Val::TtS, Val::TtS) | (Val::EmptyS, Val::EmptyS) => true,
+        (Val::Sort(s1), Val::Sort(s2)) => Ok(if allow_cumul { s1.leq(s2) } else { s1 == s2 }),
+        (Val::UnitS, Val::UnitS) | (Val::TtS, Val::TtS) | (Val::EmptyS, Val::EmptyS) => Ok(true),
         (
             Val::Pi {
                 dom_sort: ds1,
@@ -2559,37 +3056,40 @@ pub fn conv_val(
                 ..
             },
         ) => {
-            // `SProp` vs `Type` is strictly disjoint; `Type u` vs `Type v` is governed by
-            // conversion/cumulativity on the actual domain & codomain types `d1/d2`, `b1/b2`!
             if ds1.is_sprop() != ds2.is_sprop() || cs1.is_sprop() != cs2.is_sprop() {
-                return false;
+                return Ok(false);
             }
-            if !conv_val(genv, lvl, var_types, d1, d2, false) {
-                return false;
+            if !conv_val_with_fuel(genv, lvl, var_types, d1, d2, false, fuel)? {
+                return Ok(false);
             }
             let x = Val::var(lvl);
-            let b1 = apply_closure(genv, c1, x.clone());
-            let b2 = apply_closure(genv, c2, x);
+            let b1 = apply_closure_with_fuel(genv, c1, x.clone(), fuel)?;
+            let b2 = apply_closure_with_fuel(genv, c2, x, fuel)?;
             let mut next_types = var_types.to_vec();
             next_types.push(d1.clone());
-            conv_val(genv, lvl + 1, &next_types, &b1, &b2, allow_cumul)
+            conv_val_with_fuel(genv, lvl + 1, &next_types, &b1, &b2, allow_cumul, fuel)
         }
         (Val::Lam { dom, body: b1, .. }, Val::Lam { body: b2, .. }) => {
             let x = Val::var(lvl);
-            let r1 = apply_closure(genv, b1, x.clone());
-            let r2 = apply_closure(genv, b2, x);
+            let r1 = apply_closure_with_fuel(genv, b1, x.clone(), fuel)?;
+            let r2 = apply_closure_with_fuel(genv, b2, x, fuel)?;
             let mut next_types = var_types.to_vec();
             next_types.push(dom.clone());
-            conv_val(genv, lvl + 1, &next_types, &r1, &r2, false)
+            conv_val_with_fuel(genv, lvl + 1, &next_types, &r1, &r2, false, fuel)
         }
-        // η on one-sided lambda
-        (Val::Lam { dom, body, .. }, other) | (other, Val::Lam { dom, body, .. }) => {
+        // Guarded one-sided η-conversion: ONLY apply when `other` is actually callable!
+        (Val::Lam { dom, body, .. }, other) | (other, Val::Lam { dom, body, .. })
+            if matches!(
+                other,
+                Val::Neutral(_) | Val::PartialInd { .. } | Val::PartialCtor { .. }
+            ) =>
+        {
             let x = Val::var(lvl);
-            let r1 = apply_closure(genv, body, x.clone());
-            let r2 = apply(genv, Rc::new(other.clone()), x);
+            let r1 = apply_closure_with_fuel(genv, body, x.clone(), fuel)?;
+            let r2 = apply_with_fuel(genv, Rc::new(other.clone()), x, fuel)?;
             let mut next_types = var_types.to_vec();
             next_types.push(dom.clone());
-            conv_val(genv, lvl + 1, &next_types, &r1, &r2, false)
+            conv_val_with_fuel(genv, lvl + 1, &next_types, &r1, &r2, false, fuel)
         }
         (
             Val::Sigma {
@@ -2608,17 +3108,17 @@ pub fn conv_val(
             },
         ) => {
             if fs1.is_sprop() != fs2.is_sprop() || ss1.is_sprop() != ss2.is_sprop() {
-                return false;
+                return Ok(false);
             }
-            if !conv_val(genv, lvl, var_types, f1, f2, allow_cumul) {
-                return false;
+            if !conv_val_with_fuel(genv, lvl, var_types, f1, f2, allow_cumul, fuel)? {
+                return Ok(false);
             }
             let x = Val::var(lvl);
-            let b1 = apply_closure(genv, s1, x.clone());
-            let b2 = apply_closure(genv, s2, x);
+            let b1 = apply_closure_with_fuel(genv, s1, x.clone(), fuel)?;
+            let b2 = apply_closure_with_fuel(genv, s2, x, fuel)?;
             let mut next_types = var_types.to_vec();
             next_types.push(f1.clone());
-            conv_val(genv, lvl + 1, &next_types, &b1, &b2, allow_cumul)
+            conv_val_with_fuel(genv, lvl + 1, &next_types, &b1, &b2, allow_cumul, fuel)
         }
         (
             Val::Pair {
@@ -2631,14 +3131,16 @@ pub fn conv_val(
             },
         ) => {
             if let Val::Sigma { fst, snd, .. } = sigma_ty.as_ref() {
-                if !conv_typed(genv, lvl, var_types, fst, a1, a2) {
-                    return false;
+                if !conv_typed_with_fuel(genv, lvl, var_types, fst, a1, a2, fuel)? {
+                    return Ok(false);
                 }
-                let b_ty = apply_closure(genv, snd, a1.clone());
-                conv_typed(genv, lvl, var_types, &b_ty, b1, b2)
+                let b_ty = apply_closure_with_fuel(genv, snd, a1.clone(), fuel)?;
+                conv_typed_with_fuel(genv, lvl, var_types, &b_ty, b1, b2, fuel)
             } else {
-                conv_val(genv, lvl, var_types, a1, a2, false)
-                    && conv_val(genv, lvl, var_types, b1, b2, false)
+                Ok(
+                    conv_val_with_fuel(genv, lvl, var_types, a1, a2, false, fuel)?
+                        && conv_val_with_fuel(genv, lvl, var_types, b1, b2, false, fuel)?,
+                )
             }
         }
         (
@@ -2655,11 +3157,10 @@ pub fn conv_val(
                 ..
             },
         ) => {
-            // Note: `equiv` lives in `SProp`, so it is proof-irrelevant!
             let lvl_ok = if allow_cumul { l1.leq(l2) } else { l1 == l2 };
-            lvl_ok
-                && conv_val(genv, lvl, var_types, t1, t2, allow_cumul)
-                && conv_val(genv, lvl, var_types, r1, r2, false)
+            Ok(lvl_ok
+                && conv_val_with_fuel(genv, lvl, var_types, t1, t2, allow_cumul, fuel)?
+                && conv_val_with_fuel(genv, lvl, var_types, r1, r2, false, fuel)?)
         }
         (
             Val::QuotMk {
@@ -2674,11 +3175,9 @@ pub fn conv_val(
                 val: v2,
                 ..
             },
-        ) => {
-            conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_val(genv, lvl, var_types, r1, r2, false)
-                && conv_typed(genv, lvl, var_types, t1, v1, v2)
-        }
+        ) => Ok(conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_val_with_fuel(genv, lvl, var_types, r1, r2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, v1, v2, fuel)?),
         (
             Val::Ind {
                 name: n1,
@@ -2690,7 +3189,12 @@ pub fn conv_val(
                 levels: ls2,
                 params: p2,
             },
-        ) => n1 == n2 && ls1 == ls2 && conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2),
+        ) => {
+            if n1 != n2 || ls1 != ls2 {
+                return Ok(false);
+            }
+            conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2, fuel)
+        }
         (
             Val::PartialInd {
                 name: n1,
@@ -2704,7 +3208,12 @@ pub fn conv_val(
                 args: a2,
                 ..
             },
-        ) => n1 == n2 && ls1 == ls2 && conv_ind_params(genv, lvl, var_types, n1, ls1, a1, a2),
+        ) => {
+            if n1 != n2 || ls1 != ls2 {
+                return Ok(false);
+            }
+            conv_ind_params(genv, lvl, var_types, n1, ls1, a1, a2, fuel)
+        }
         (
             Val::Ctor {
                 ind_name: n1,
@@ -2722,14 +3231,15 @@ pub fn conv_val(
             },
         ) => {
             if n1 != n2 || c1 != c2 || ls1 != ls2 || p1.len() != p2.len() || f1.len() != f2.len() {
-                return false;
+                return Ok(false);
             }
-            if !conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2) {
-                return false;
+            if !conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2, fuel)? {
+                return Ok(false);
             }
-            // Check fields with SProp proof irrelevance for proposition fields!
             if let Some(ind) = genv.get_inductive(n1) {
-                let ctor = &ind.ctors[*c1];
+                let Some(ctor) = ind.ctors.get(*c1) else {
+                    return Ok(false);
+                };
                 let lmap: BTreeMap<String, Rc<Level>> = ind
                     .univ_params
                     .iter()
@@ -2739,21 +3249,23 @@ pub fn conv_val(
                 let mut fenv = p1.clone();
                 for (i, field) in ctor.fields.iter().enumerate() {
                     if field.sort.subst(&lmap).is_sprop() {
-                        // Proof-irrelevant field in a structure/constructor!
                         fenv.push(f1[i].clone());
                         continue;
                     }
-                    let fty = eval(genv, &fenv, &field.ty.subst_levels(&lmap));
-                    if !conv_typed(genv, lvl, var_types, &fty, &f1[i], &f2[i]) {
-                        return false;
+                    let fty = eval_with_fuel(genv, &fenv, &field.ty.subst_levels(&lmap), fuel)?;
+                    if !conv_typed_with_fuel(genv, lvl, var_types, &fty, &f1[i], &f2[i], fuel)? {
+                        return Ok(false);
                     }
                     fenv.push(f1[i].clone());
                 }
-                true
+                Ok(true)
             } else {
-                f1.iter()
-                    .zip(f2.iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+                for (a, b) in f1.iter().zip(f2.iter()) {
+                    if !conv_val_with_fuel(genv, lvl, var_types, a, b, false, fuel)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
         }
         (
@@ -2774,17 +3286,28 @@ pub fn conv_val(
             },
         ) => {
             if n1 != n2 || c1 != c2 || ls1 != ls2 || a1.len() != a2.len() {
-                return false;
+                return Ok(false);
             }
             let p_len = (*n_params).min(a1.len());
-            if !conv_ind_params(genv, lvl, var_types, n1, ls1, &a1[..p_len], &a2[..p_len]) {
-                return false;
+            if !conv_ind_params(
+                genv,
+                lvl,
+                var_types,
+                n1,
+                ls1,
+                &a1[..p_len],
+                &a2[..p_len],
+                fuel,
+            )? {
+                return Ok(false);
             }
             if a1.len() <= p_len {
-                return true;
+                return Ok(true);
             }
             if let Some(ind) = genv.get_inductive(n1) {
-                let ctor = &ind.ctors[*c1];
+                let Some(ctor) = ind.ctors.get(*c1) else {
+                    return Ok(false);
+                };
                 let lmap: BTreeMap<String, Rc<Level>> = ind
                     .univ_params
                     .iter()
@@ -2793,31 +3316,36 @@ pub fn conv_val(
                     .collect();
                 let mut fenv = a1[..p_len].to_vec();
                 for (fi, (x, y)) in a1[p_len..].iter().zip(a2[p_len..].iter()).enumerate() {
-                    let field = &ctor.fields[fi];
+                    let Some(field) = ctor.fields.get(fi) else {
+                        return Ok(false);
+                    };
                     if field.sort.subst(&lmap).is_sprop() {
                         fenv.push(x.clone());
                         continue;
                     }
-                    let fty = eval(genv, &fenv, &field.ty.subst_levels(&lmap));
-                    if !conv_typed(genv, lvl, var_types, &fty, x, y) {
-                        return false;
+                    let fty = eval_with_fuel(genv, &fenv, &field.ty.subst_levels(&lmap), fuel)?;
+                    if !conv_typed_with_fuel(genv, lvl, var_types, &fty, x, y, fuel)? {
+                        return Ok(false);
                     }
                     fenv.push(x.clone());
                 }
-                true
+                Ok(true)
             } else {
-                a1[p_len..]
-                    .iter()
-                    .zip(a2[p_len..].iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+                for (a, b) in a1[p_len..].iter().zip(a2[p_len..].iter()) {
+                    if !conv_val_with_fuel(genv, lvl, var_types, a, b, false, fuel)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
         }
-        (Val::Neutral(n1), Val::Neutral(n2)) => conv_neutral(genv, lvl, var_types, n1, n2),
-        _ => false,
+        (Val::Neutral(n1), Val::Neutral(n2)) => conv_neutral(genv, lvl, var_types, n1, n2, fuel),
+        _ => Ok(false),
     }
 }
 
 /// Type-directed comparison of inductive type parameters (respects `SProp` parameter proof irrelevance!).
+#[allow(clippy::too_many_arguments)]
 fn conv_ind_params(
     genv: &Environment,
     lvl: Lvl,
@@ -2826,9 +3354,10 @@ fn conv_ind_params(
     levels: &[Rc<Level>],
     p1: &[Rc<Val>],
     p2: &[Rc<Val>],
-) -> bool {
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
     if p1.len() != p2.len() {
-        return false;
+        return Ok(false);
     }
     if let Some(ind) = genv.get_inductive(ind_name) {
         let lmap: BTreeMap<String, Rc<Level>> = ind
@@ -2843,17 +3372,20 @@ fn conv_ind_params(
                 penv.push(p1[i].clone());
                 continue;
             }
-            let pty = eval(genv, &penv, &param.ty.subst_levels(&lmap));
-            if !conv_typed(genv, lvl, var_types, &pty, &p1[i], &p2[i]) {
-                return false;
+            let pty = eval_with_fuel(genv, &penv, &param.ty.subst_levels(&lmap), fuel)?;
+            if !conv_typed_with_fuel(genv, lvl, var_types, &pty, &p1[i], &p2[i], fuel)? {
+                return Ok(false);
             }
             penv.push(p1[i].clone());
         }
-        true
+        Ok(true)
     } else {
-        p1.iter()
-            .zip(p2.iter())
-            .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+        for (a, b) in p1.iter().zip(p2.iter()) {
+            if !conv_val_with_fuel(genv, lvl, var_types, a, b, false, fuel)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -2863,32 +3395,30 @@ fn conv_neutral(
     var_types: &[Rc<Val>],
     n1: &Neutral,
     n2: &Neutral,
-) -> bool {
+    fuel: &mut Fuel,
+) -> Result<bool, KernelError> {
+    fuel.tick()?;
     match (n1, n2) {
-        (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
-        (Neutral::Const(c1, ls1), Neutral::Const(c2, ls2)) => c1 == c2 && ls1 == ls2,
+        (Neutral::Var(l1), Neutral::Var(l2)) => Ok(l1 == l2),
+        (Neutral::Const(c1, ls1), Neutral::Const(c2, ls2)) => Ok(c1 == c2 && ls1 == ls2),
         (Neutral::App(f1, a1), Neutral::App(f2, a2)) => {
-            if !conv_neutral(genv, lvl, var_types, f1, f2) {
-                return false;
+            if !conv_neutral(genv, lvl, var_types, f1, f2, fuel)? {
+                return Ok(false);
             }
-            // Type-directed argument comparison: if the domain is `SProp`, proof irrelevance applies!
-            if let Some(f_ty) = infer_neutral_ty(genv, var_types, f1) {
+            if let Some(f_ty) = infer_neutral_ty_with_fuel(genv, var_types, f1, fuel)? {
                 if let Val::Pi { dom, .. } = f_ty.as_ref() {
-                    return conv_typed(genv, lvl, var_types, dom, a1, a2);
+                    return conv_typed_with_fuel(genv, lvl, var_types, dom, a1, a2, fuel);
                 }
             }
-            conv_val(genv, lvl, var_types, a1, a2, false)
+            conv_val_with_fuel(genv, lvl, var_types, a1, a2, false, fuel)
         }
         (Neutral::Fst(p1), Neutral::Fst(p2)) | (Neutral::Snd(p1), Neutral::Snd(p2)) => {
-            conv_neutral(genv, lvl, var_types, p1, p2)
+            conv_neutral(genv, lvl, var_types, p1, p2, fuel)
         }
         (
             Neutral::Exfalso { target_ty: t1, .. },
             Neutral::Exfalso { target_ty: t2, .. },
-        ) => {
-            // Proof of ⊥_s is proof-irrelevant!
-            conv_val(genv, lvl, var_types, t1, t2, false)
-        }
+        ) => conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel),
         (
             Neutral::ObsEq {
                 ty_sort: s1,
@@ -2902,12 +3432,10 @@ fn conv_neutral(
                 lhs: l2,
                 rhs: r2,
             },
-        ) => {
-            s1.is_sprop() == s2.is_sprop()
-                && conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_typed(genv, lvl, var_types, t1, l1, l2)
-                && conv_typed(genv, lvl, var_types, t1, r1, r2)
-        }
+        ) => Ok(s1.is_sprop() == s2.is_sprop()
+            && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, l1, l2, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, r1, r2, fuel)?),
         (
             Neutral::Cast {
                 level: l1,
@@ -2923,17 +3451,15 @@ fn conv_neutral(
                 val: v2,
                 ..
             },
-        ) => {
-            // `eq` is in `SProp` -> proof-irrelevant!
-            l1 == l2
-                && conv_val(genv, lvl, var_types, f1, f2, false)
-                && conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_typed(genv, lvl, var_types, f1, v1, v2)
-        }
+        ) => Ok(l1 == l2
+            && conv_val_with_fuel(genv, lvl, var_types, f1, f2, false, fuel)?
+            && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, f1, v1, v2, fuel)?),
         (
             Neutral::QuotRec {
                 ty: t1,
                 rel: r1,
+                motive_sort: ms1,
                 motive: m1,
                 on_mk: f1,
                 scrut: s1,
@@ -2942,18 +3468,29 @@ fn conv_neutral(
             Neutral::QuotRec {
                 ty: t2,
                 rel: r2,
+                motive_sort: ms2,
                 motive: m2,
                 on_mk: f2,
                 scrut: s2,
                 ..
             },
         ) => {
+            if ms1.is_sprop() != ms2.is_sprop() {
+                return Ok(false);
+            }
             // `equiv` and `resp` are in `SProp` -> proof-irrelevant!
-            conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_val(genv, lvl, var_types, r1, r2, false)
-                && conv_val(genv, lvl, var_types, m1, m2, false)
-                && conv_val(genv, lvl, var_types, f1, f2, false)
-                && conv_neutral(genv, lvl, var_types, s1, s2)
+            if !conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+                || !conv_val_with_fuel(genv, lvl, var_types, r1, r2, false, fuel)?
+                || !conv_val_with_fuel(genv, lvl, var_types, m1, m2, false, fuel)?
+                || !conv_neutral(genv, lvl, var_types, s1, s2, fuel)?
+            {
+                return Ok(false);
+            }
+            // Symmetric with `IndRec`: if motive lands in `SProp`, `on_mk` returns `SProp` -> proof-irrelevant!
+            if ms1.is_sprop() {
+                return Ok(true);
+            }
+            conv_val_with_fuel(genv, lvl, var_types, f1, f2, false, fuel)
         }
         (
             Neutral::IndRec {
@@ -2975,30 +3512,28 @@ fn conv_neutral(
                 scrut: s2,
             },
         ) => {
-            if i1 != i2 || ls1 != ls2 || b1.len() != b2.len() {
-                return false;
+            if i1 != i2 || ls1 != ls2 || b1.len() != b2.len() || ms1.is_sprop() != ms2.is_sprop() {
+                return Ok(false);
             }
-            if ms1.is_sprop() != ms2.is_sprop() {
-                return false;
+            if !conv_ind_params(genv, lvl, var_types, i1, ls1, p1, p2, fuel)? {
+                return Ok(false);
             }
-            if !conv_ind_params(genv, lvl, var_types, i1, ls1, p1, p2) {
-                return false;
-            }
-            if !conv_val(genv, lvl, var_types, m1, m2, false)
-                || !conv_neutral(genv, lvl, var_types, s1, s2)
+            if !conv_val_with_fuel(genv, lvl, var_types, m1, m2, false, fuel)?
+                || !conv_neutral(genv, lvl, var_types, s1, s2, fuel)?
             {
-                return false;
+                return Ok(false);
             }
-            // If motive lands in `SProp`, all branches return `SProp` values -> proof-irrelevant!
             if ms1.is_sprop() {
-                return true;
+                return Ok(true);
             }
-            b1.iter()
-                .zip(b2.iter())
-                .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+            for (a, b) in b1.iter().zip(b2.iter()) {
+                if !conv_val_with_fuel(genv, lvl, var_types, a, b, false, fuel)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         // Strict structural comparison for proof neutrals when compared untyped
-        // (under typed conversion `conv_typed`, `is_sprop_type` already short-circuits!).
         (
             Neutral::Refl {
                 ty_sort: s1,
@@ -3010,11 +3545,9 @@ fn conv_neutral(
                 ty: t2,
                 val: v2,
             },
-        ) => {
-            s1.is_sprop() == s2.is_sprop()
-                && conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_typed(genv, lvl, var_types, t1, v1, v2)
-        }
+        ) => Ok(s1.is_sprop() == s2.is_sprop()
+            && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, v1, v2, fuel)?),
         (
             Neutral::SubstS {
                 ty_sort: s1,
@@ -3032,13 +3565,11 @@ fn conv_neutral(
                 rhs: r2,
                 ..
             },
-        ) => {
-            s1.is_sprop() == s2.is_sprop()
-                && conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_val(genv, lvl, var_types, m1, m2, false)
-                && conv_typed(genv, lvl, var_types, t1, l1, l2)
-                && conv_typed(genv, lvl, var_types, t1, r1, r2)
-        }
+        ) => Ok(s1.is_sprop() == s2.is_sprop()
+            && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_val_with_fuel(genv, lvl, var_types, m1, m2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, l1, l2, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, r1, r2, fuel)?),
         (
             Neutral::CastRefl {
                 level: l1,
@@ -3052,17 +3583,9 @@ fn conv_neutral(
                 val: v2,
                 ..
             },
-        ) => {
-            l1 == l2
-                && conv_val(genv, lvl, var_types, t1, t2, false)
-                && conv_typed(genv, lvl, var_types, t1, v1, v2)
-        }
-        _ => false,
+        ) => Ok(l1 == l2
+            && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
+            && conv_typed_with_fuel(genv, lvl, var_types, t1, v1, v2, fuel)?),
+        _ => Ok(false),
     }
-}
-
-/// Normalize a core term completely to normal form.
-pub fn normalize(genv: &Environment, term: &Term) -> Rc<Term> {
-    let val = eval(genv, &[], term);
-    quote(genv, 0, &val)
 }

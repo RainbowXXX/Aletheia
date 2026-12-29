@@ -3,7 +3,7 @@ use std::rc::Rc;
 use aletheia::core::{CtorDecl, Environment, FieldDecl, InductiveDecl, ParamDecl, RecShape, Term};
 use aletheia::kernel::{self, LocalCtx};
 use aletheia::level::{Level, Sort};
-use aletheia::nbe::{self, Neutral, Val};
+use aletheia::nbe::{self, Fuel, Neutral, Val};
 
 fn env_with_nat_and_bool() -> Environment {
     let mut env = Environment::new();
@@ -74,7 +74,7 @@ fn whitebox_cumulativity_pi_and_sigma_obseq_consistent() {
         lhs: pi_lvl0.clone(),
         rhs: pi_lvl1.clone(),
     });
-    let eq_val = nbe::eval(&env, &[], &eq_ty);
+    let eq_val = nbe::eval(&env, &[], &eq_ty).unwrap();
     assert!(
         !matches!(eq_val.as_ref(), Val::EmptyS),
         "cumulatively lifted Pi types must NOT reduce to ⊥_s!"
@@ -111,10 +111,10 @@ fn whitebox_cumulativity_pi_and_sigma_obseq_consistent() {
         Term::sort(Sort::Type(Level::one())),
         nat,
     );
-    let v0 = nbe::eval(&env, &[], &sig0);
-    let v1 = nbe::eval(&env, &[], &sig1);
+    let v0 = nbe::eval(&env, &[], &sig0).unwrap();
+    let v1 = nbe::eval(&env, &[], &sig1).unwrap();
     assert!(
-        nbe::conv_subtype(&env, 0, &[], &v0, &v1),
+        nbe::conv_subtype(&env, 0, &[], &v0, &v1).unwrap(),
         "Sigma should be covariant under cumulativity"
     );
 }
@@ -238,10 +238,10 @@ fn whitebox_sprop_param_inductive_irrelevance() {
 
     let g1 = Term::apps(Term::cnst("Guarded", vec![]), [Term::var(2), Term::var(1)]);
     let g2 = Term::apps(Term::cnst("Guarded", vec![]), [Term::var(2), Term::var(0)]);
-    let g1_v = nbe::eval(&env, &ctx.vals, &g1);
-    let g2_v = nbe::eval(&env, &ctx.vals, &g2);
+    let g1_v = nbe::eval(&env, &ctx.vals, &g1).unwrap();
+    let g2_v = nbe::eval(&env, &ctx.vals, &g2).unwrap();
     assert!(
-        nbe::conv_val(&env, ctx.lvl(), &ctx.types, &g1_v, &g2_v, false),
+        nbe::conv_val(&env, ctx.lvl(), &ctx.types, &g1_v, &g2_v, false).unwrap(),
         "Guarded P h1 must be convertible to Guarded P h2"
     );
 
@@ -253,10 +253,10 @@ fn whitebox_sprop_param_inductive_irrelevance() {
         Term::cnst("Guarded.mk", vec![]),
         [Term::var(2), Term::var(0), Term::cnst("Nat.zero", vec![])],
     );
-    let mk1_v = nbe::eval(&env, &ctx.vals, &mk1);
-    let mk2_v = nbe::eval(&env, &ctx.vals, &mk2);
+    let mk1_v = nbe::eval(&env, &ctx.vals, &mk1).unwrap();
+    let mk2_v = nbe::eval(&env, &ctx.vals, &mk2).unwrap();
     assert!(
-        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &g1_v, &mk1_v, &mk2_v),
+        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &g1_v, &mk1_v, &mk2_v).unwrap(),
         "Guarded.mk P h1 0 must be convertible to Guarded.mk P h2 0"
     );
 }
@@ -273,17 +273,17 @@ fn whitebox_compound_neutral_sprop_types() {
     // 4a. `Neutral::Fst`: `p : Σ (P : SProp), Nat`, then `p.1` is an `SProp`!
     let mut ctx = LocalCtx::new();
     let sig_t = Term::sigma("_", Sort::type0(), Sort::type0(), Term::sort(Sort::SProp), nat.clone());
-    let sig_v = nbe::eval(&env, &[], &sig_t);
+    let sig_v = nbe::eval(&env, &[], &sig_t).unwrap();
     ctx.push("p".to_string(), sig_v);
-    let p_fst_v = nbe::eval(&env, &ctx.vals, &Rc::new(Term::Fst(Term::var(0))));
+    let p_fst_v = nbe::eval(&env, &ctx.vals, &Rc::new(Term::Fst(Term::var(0)))).unwrap();
     assert!(
-        nbe::is_sprop_type(&env, &ctx.types, &p_fst_v),
+        nbe::is_sprop_type(&env, &ctx.types, &p_fst_v).unwrap(),
         "Neutral::Fst of `Σ (P : SProp), Nat` MUST be recognized as SProp"
     );
     ctx.push("x".to_string(), p_fst_v.clone());
     ctx.push("y".to_string(), p_fst_v.clone());
     assert!(
-        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &p_fst_v, &Val::var(1), &Val::var(2)),
+        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &p_fst_v, &Val::var(1), &Val::var(2)).unwrap(),
         "two inhabitants of `p.1 : SProp` MUST be definitionally equal"
     );
 
@@ -291,7 +291,7 @@ fn whitebox_compound_neutral_sprop_types() {
     let mut ctx2 = LocalCtx::new();
     ctx2.push("P".to_string(), Rc::new(Val::Sort(Sort::SProp)));
     ctx2.push("Q".to_string(), Rc::new(Val::Sort(Sort::SProp)));
-    ctx2.push("b".to_string(), nbe::eval(&env, &[], &bool_t));
+    ctx2.push("b".to_string(), nbe::eval(&env, &[], &bool_t).unwrap());
     let ind_rec_prop = Rc::new(Term::IndRec {
         ind_name: "Bool".to_string(),
         levels: vec![],
@@ -301,15 +301,16 @@ fn whitebox_compound_neutral_sprop_types() {
         branches: vec![Term::var(2), Term::var(1)],
         scrut: Term::var(0),
     });
-    let ind_rec_v = nbe::eval(&env, &ctx2.vals, &ind_rec_prop);
+    let ind_rec_v = nbe::eval(&env, &ctx2.vals, &ind_rec_prop).unwrap();
     assert!(
-        nbe::is_sprop_type(&env, &ctx2.types, &ind_rec_v),
+        nbe::is_sprop_type(&env, &ctx2.types, &ind_rec_v).unwrap(),
         "Neutral::IndRec returning SProp MUST be recognized as SProp"
     );
     ctx2.push("u".to_string(), ind_rec_v.clone());
     ctx2.push("v".to_string(), ind_rec_v.clone());
     assert!(
-        nbe::conv_typed(&env, ctx2.lvl(), &ctx2.types, &ind_rec_v, &Val::var(3), &Val::var(4)),
+        nbe::conv_typed(&env, ctx2.lvl(), &ctx2.types, &ind_rec_v, &Val::var(3), &Val::var(4))
+            .unwrap(),
         "two inhabitants of `IndRec b P Q : SProp` MUST be definitionally equal"
     );
 
@@ -327,23 +328,25 @@ fn whitebox_compound_neutral_sprop_types() {
         scrut: Term::var(0),
     });
     let f_dep_ty = Term::pi("b", Sort::type0(), Sort::Type(Level::one()), bool_t, dep_cod);
-    ctx3.push("F".to_string(), nbe::eval(&env, &[], &f_dep_ty));
+    ctx3.push("F".to_string(), nbe::eval(&env, &[], &f_dep_ty).unwrap());
     let f_true = nbe::eval(
         &env,
         &ctx3.vals,
         &Term::app(Term::var(0), Term::cnst("Bool.true", vec![])),
-    );
+    )
+    .unwrap();
     let f_false = nbe::eval(
         &env,
         &ctx3.vals,
         &Term::app(Term::var(0), Term::cnst("Bool.false", vec![])),
-    );
+    )
+    .unwrap();
     assert!(
-        nbe::is_sprop_type(&env, &ctx3.types, &f_true),
+        nbe::is_sprop_type(&env, &ctx3.types, &f_true).unwrap(),
         "dependent `F Bool.true` must be recognized as SProp (using real argument!)"
     );
     assert!(
-        !nbe::is_sprop_type(&env, &ctx3.types, &f_false),
+        !nbe::is_sprop_type(&env, &ctx3.types, &f_false).unwrap(),
         "dependent `F Bool.false` must NOT be recognized as SProp"
     );
 }
@@ -475,18 +478,253 @@ fn whitebox_reject_forged_obseq_sprop_tag() {
     );
 }
 
-/// 8. Strict bounds checking: out-of-scope de Bruijn index in `eval` MUST panic, not silently return `Var(0)`!
+/// 8. Strict bounds checking: out-of-scope de Bruijn index in `eval` MUST return `Err` (zero panic!).
 #[test]
-#[should_panic(expected = "out of scope")]
-fn whitebox_strict_eval_oob_panics() {
+fn whitebox_strict_eval_oob_returns_err() {
     let env = Environment::new();
-    let _ = nbe::eval(&env, &[], &Term::var(5));
+    let err = nbe::eval(&env, &[], &Term::var(5)).expect_err("OOB de Bruijn index must return Err");
+    assert!(
+        err.0.contains("out of scope"),
+        "unexpected error: {}",
+        err.0
+    );
 }
 
-/// 9. Strict bounds checking: out-of-scope de Bruijn level in `quote` MUST panic, not saturate to `Var(0)`!
+/// 9. Strict bounds checking: out-of-scope de Bruijn level in `quote` MUST return `Err` (zero panic!).
 #[test]
-#[should_panic(expected = "out of scope")]
-fn whitebox_strict_quote_oob_panics() {
+fn whitebox_strict_quote_oob_returns_err() {
     let env = Environment::new();
-    let _ = nbe::quote(&env, 1, &Val::Neutral(Rc::new(Neutral::Var(5))));
+    let err = nbe::quote(&env, 1, &Val::Neutral(Rc::new(Neutral::Var(5))))
+        .expect_err("OOB de Bruijn level must return Err");
+    assert!(
+        err.0.contains("out of scope"),
+        "unexpected error: {}",
+        err.0
+    );
+}
+
+/// 10. One-sided η-conversion guard: comparing a lambda against a non-callable canonical value
+///     (e.g., `Nat`, `Nat.zero`) MUST return `Ok(false)` and NEVER panic!
+#[test]
+fn whitebox_one_sided_eta_non_callable_no_panic() {
+    let env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+    let lam = Term::lam("x", nat.clone(), Term::var(0));
+    let zero = Term::cnst("Nat.zero", vec![]);
+
+    let lam_v = nbe::eval(&env, &[], &lam).unwrap();
+    let nat_v = nbe::eval(&env, &[], &nat).unwrap();
+    let zero_v = nbe::eval(&env, &[], &zero).unwrap();
+
+    assert_eq!(
+        nbe::conv_val(&env, 0, &[], &lam_v, &nat_v, false).unwrap(),
+        false
+    );
+    assert_eq!(
+        nbe::conv_val(&env, 0, &[], &nat_v, &lam_v, false).unwrap(),
+        false
+    );
+    assert_eq!(
+        nbe::conv_val(&env, 0, &[], &lam_v, &zero_v, false).unwrap(),
+        false
+    );
+    assert_eq!(
+        nbe::conv_val(&env, 0, &[], &zero_v, &lam_v, false).unwrap(),
+        false
+    );
+
+    let mut ctx = LocalCtx::new();
+    assert!(
+        kernel::check(&env, &mut ctx, &lam, &nat_v).is_err(),
+        "checking a lambda against Nat must cleanly return Err"
+    );
+}
+
+/// 11. `Neutral::QuotRec` `SProp` proof-irrelevance symmetry:
+///     When `motive_sort` is `SProp`, two `Neutral::QuotRec` nodes with identical quotient, motive,
+///     and scrutinee MUST be definitionally equal even if their `on_mk` proofs differ syntactically!
+///     When `motive_sort` is `Type 0`, differing `on_mk` functions MUST remain unequal.
+#[test]
+fn whitebox_quotrec_sprop_neutral_symmetry() {
+    let env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+    let rel = Term::lam("_", nat.clone(), Term::lam("_", nat.clone(), Rc::new(Term::UnitS)));
+    let equiv = Rc::new(Term::Pair {
+        fst: Term::lam("_", nat.clone(), Rc::new(Term::TtS)),
+        snd: Rc::new(Term::Pair {
+            fst: Term::lam(
+                "_",
+                nat.clone(),
+                Term::lam(
+                    "_",
+                    nat.clone(),
+                    Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS)),
+                ),
+            ),
+            snd: Term::lam(
+                "_",
+                nat.clone(),
+                Term::lam(
+                    "_",
+                    nat.clone(),
+                    Term::lam(
+                        "_",
+                        nat.clone(),
+                        Term::lam(
+                            "_",
+                            Rc::new(Term::UnitS),
+                            Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS)),
+                        ),
+                    ),
+                ),
+            ),
+            sigma_ty: Rc::new(Term::UnitS),
+        }),
+        sigma_ty: Rc::new(Term::UnitS),
+    });
+    let quot = Rc::new(Term::Quot {
+        level: Level::zero(),
+        ty: nat.clone(),
+        rel: rel.clone(),
+        equiv: equiv.clone(),
+    });
+
+    let mut ctx = LocalCtx::new();
+    ctx.push("P".to_string(), Rc::new(Val::Sort(Sort::SProp)));
+    ctx.push("h1".to_string(), Val::var(0));
+    ctx.push("h2".to_string(), Val::var(0));
+    ctx.push("q".to_string(), nbe::eval(&env, &[], &quot).unwrap());
+
+    // Two `QuotRec` into `SProp` with differing `on_mk` (`fun _ => h1` vs `fun _ => h2`)
+    let qrec_sprop_1 = Rc::new(Term::QuotRec {
+        level: Level::zero(),
+        ty: nat.clone(),
+        rel: rel.clone(),
+        equiv: equiv.clone(),
+        motive_sort: Sort::SProp,
+        motive: Term::lam("_", quot.clone(), Term::var(4)), // P
+        on_mk: Term::lam("_", nat.clone(), Term::var(3)),  // h1
+        resp: Term::lam(
+            "_",
+            nat.clone(),
+            Term::lam("_", nat.clone(), Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS))),
+        ),
+        scrut: Term::var(0), // q
+    });
+    let qrec_sprop_2 = Rc::new(Term::QuotRec {
+        level: Level::zero(),
+        ty: nat.clone(),
+        rel: rel.clone(),
+        equiv: equiv.clone(),
+        motive_sort: Sort::SProp,
+        motive: Term::lam("_", quot.clone(), Term::var(4)), // P
+        on_mk: Term::lam("_", nat.clone(), Term::var(2)),  // h2 (different proof!)
+        resp: Term::lam(
+            "_",
+            nat.clone(),
+            Term::lam("_", nat.clone(), Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS))),
+        ),
+        scrut: Term::var(0), // q
+    });
+    let v1 = nbe::eval(&env, &ctx.vals, &qrec_sprop_1).unwrap();
+    let v2 = nbe::eval(&env, &ctx.vals, &qrec_sprop_2).unwrap();
+    assert!(
+        nbe::conv_val(&env, ctx.lvl(), &ctx.types, &v1, &v2, false).unwrap(),
+        "Neutral::QuotRec into SProp must treat differing `on_mk` proofs as equal (proof irrelevance)"
+    );
+
+    // Counter-check: `QuotRec` into `Type 0` with differing `on_mk` (`0` vs `1`) MUST be unequal!
+    let qrec_type_1 = Rc::new(Term::QuotRec {
+        level: Level::zero(),
+        ty: nat.clone(),
+        rel: rel.clone(),
+        equiv: equiv.clone(),
+        motive_sort: Sort::type0(),
+        motive: Term::lam("_", quot.clone(), nat.clone()),
+        on_mk: Term::lam("_", nat.clone(), Term::cnst("Nat.zero", vec![])),
+        resp: Term::lam(
+            "_",
+            nat.clone(),
+            Term::lam("_", nat.clone(), Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS))),
+        ),
+        scrut: Term::var(0),
+    });
+    let qrec_type_2 = Rc::new(Term::QuotRec {
+        level: Level::zero(),
+        ty: nat.clone(),
+        rel,
+        equiv,
+        motive_sort: Sort::type0(),
+        motive: Term::lam("_", quot, nat.clone()),
+        on_mk: Term::lam(
+            "_",
+            nat,
+            Term::app(Term::cnst("Nat.succ", vec![]), Term::cnst("Nat.zero", vec![])),
+        ),
+        resp: Term::lam(
+            "_",
+            Term::cnst("Nat", vec![]),
+            Term::lam(
+                "_",
+                Term::cnst("Nat", vec![]),
+                Term::lam("_", Rc::new(Term::UnitS), Rc::new(Term::TtS)),
+            ),
+        ),
+        scrut: Term::var(0),
+    });
+    let vt1 = nbe::eval(&env, &ctx.vals, &qrec_type_1).unwrap();
+    let vt2 = nbe::eval(&env, &ctx.vals, &qrec_type_2).unwrap();
+    assert!(
+        !nbe::conv_val(&env, ctx.lvl(), &ctx.types, &vt1, &vt2, false).unwrap(),
+        "Neutral::QuotRec into Type 0 with different `on_mk` must NOT be equal"
+    );
+}
+
+/// 12. Explicit `Fuel` budget exhaustion:
+///     Running NbE or kernel checking with an insufficient fuel budget MUST cleanly return
+///     `Err(KernelError)` containing `"fuel exhausted"` instead of panicking or hanging.
+#[test]
+fn whitebox_fuel_exhaustion_returns_err() {
+    let mut env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+    let mut ten = Term::cnst("Nat.zero", vec![]);
+    for _ in 0..10 {
+        ten = Term::app(Term::cnst("Nat.succ", vec![]), ten);
+    }
+
+    // 12a. Direct NbE fuel exhaustion
+    let mut tiny_fuel = Fuel::new(3);
+    let err = nbe::eval_with_fuel(&env, &[], &ten, &mut tiny_fuel)
+        .expect_err("evaluating 10 successors with fuel=3 must return fuel exhausted error");
+    assert!(
+        err.0.contains("fuel exhausted"),
+        "unexpected error: {}",
+        err.0
+    );
+
+    // 12b. Kernel `add_def_with_fuel` exhaustion vs normal budget
+    let err2 = kernel::add_def_with_fuel(
+        &mut env,
+        "ten".to_string(),
+        vec![],
+        nat.clone(),
+        ten.clone(),
+        false,
+        false,
+        5,
+    )
+    .expect_err("add_def_with_fuel with fuel=5 must fail cleanly");
+    assert!(
+        err2.0.contains("fuel exhausted"),
+        "unexpected error: {}",
+        err2.0
+    );
+    assert!(
+        env.get("ten").is_none(),
+        "failed add_def_with_fuel must not pollute environment"
+    );
+
+    // With normal budget, it succeeds cleanly!
+    kernel::add_def(&mut env, "ten".to_string(), vec![], nat, ten, false, false)
+        .expect("add_def with default fuel should succeed");
 }

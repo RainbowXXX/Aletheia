@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use crate::core::Term;
-use crate::elab::{ElabCtx, ElabError, ElabState};
+use crate::elab::{fmt_val, ElabCtx, ElabError, ElabState};
 use crate::kernel;
 use crate::level::Sort;
 use crate::nbe::{self, Neutral, Val};
@@ -48,7 +48,7 @@ pub fn run_tactics(
             format!(
                 "unsolved goal(s) ({} remaining):\n  ⊢ {}",
                 goals.len(),
-                nbe::quote(&elab.env, g.ctx.lvl(), &g.target).pretty(&g.ctx.names)
+                fmt_val(&elab.env, g.ctx.lvl(), &g.ctx.names, &g.target)
             ),
             span,
         ));
@@ -96,7 +96,9 @@ fn apply_tactic(
                     &goal.ctx.types,
                     ty,
                     &goal.target,
-                ) {
+                )
+                .map_err(|e| ElabError::new(e.0, *span))?
+                {
                     let ix = goal.ctx.lvl() - 1 - lvl;
                     return Ok((vec![], Box::new(move |_| Term::var(ix))));
                 }
@@ -104,7 +106,7 @@ fn apply_tactic(
             Err(ElabError::new(
                 format!(
                     "`assumption` failed: no hypothesis matches `{}`",
-                    nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target).pretty(&goal.ctx.names)
+                    fmt_val(&elab.env, goal.ctx.lvl(), &goal.ctx.names, &goal.target)
                 ),
                 *span,
             ))
@@ -128,18 +130,19 @@ fn apply_tactic(
                         } else {
                             n
                         };
-                        let dom_t = nbe::quote(&elab.env, cur_ctx.lvl(), dom);
+                        let dom_t = nbe::quote(&elab.env, cur_ctx.lvl(), dom)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                         let v = Val::var(cur_ctx.lvl());
                         cur_ctx.push(actual_name.clone(), dom.clone(), BinderKind::Explicit);
                         binders.push((actual_name, dom_t));
-                        cur_target = nbe::apply_closure(&elab.env, cod, v);
+                        cur_target = nbe::apply_closure(&elab.env, cod, v)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                     }
                     _ => {
                         return Err(ElabError::new(
                             format!(
                                 "`intro` expects a `∀`/`→` (or function equality) goal, got `{}`",
-                                nbe::quote(&elab.env, cur_ctx.lvl(), &cur_target)
-                                    .pretty(&cur_ctx.names)
+                                fmt_val(&elab.env, cur_ctx.lvl(), &cur_ctx.names, &cur_target)
                             ),
                             *span,
                         ))
@@ -166,13 +169,15 @@ fn apply_tactic(
         STactic::Split(span) => match goal.target.as_ref() {
             Val::Sigma { fst, snd, .. } => {
                 // Note: for non-dependent Sigma (`A ∧ B` or `A × B`) we can split cleanly into 2 subgoals!
-                let sig_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target);
+                let sig_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let g1 = Goal {
                     ctx: goal.ctx.clone(),
                     target: fst.clone(),
                 };
                 // Apply closure to a dummy var (works for non-dependent `∧`, `↔`, `×`)
-                let snd_ty = nbe::apply_closure(&elab.env, snd, Val::var(goal.ctx.lvl()));
+                let snd_ty = nbe::apply_closure(&elab.env, snd, Val::var(goal.ctx.lvl()))
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let g2 = Goal {
                     ctx: goal.ctx.clone(),
                     target: snd_ty,
@@ -194,7 +199,7 @@ fn apply_tactic(
             _ => Err(ElabError::new(
                 format!(
                     "`split` expects a conjunction `∧`, `↔`, or `×`, got `{}`",
-                    nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target).pretty(&goal.ctx.names)
+                    fmt_val(&elab.env, goal.ctx.lvl(), &goal.ctx.names, &goal.target)
                 ),
                 *span,
             )),
@@ -202,8 +207,10 @@ fn apply_tactic(
 
         STactic::Left(span) => match goal.target.as_ref() {
             Val::Ind { name, params, .. } if name == "OrS" && params.len() == 2 => {
-                let p_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[0]);
-                let q_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[1]);
+                let p_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[0])
+                    .map_err(|e| ElabError::new(e.0, *span))?;
+                let q_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[1])
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let g = Goal {
                     ctx: goal.ctx.clone(),
                     target: params[0].clone(),
@@ -220,8 +227,10 @@ fn apply_tactic(
 
         STactic::Right(span) => match goal.target.as_ref() {
             Val::Ind { name, params, .. } if name == "OrS" && params.len() == 2 => {
-                let p_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[0]);
-                let q_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[1]);
+                let p_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[0])
+                    .map_err(|e| ElabError::new(e.0, *span))?;
+                let q_t = nbe::quote(&elab.env, goal.ctx.lvl(), &params[1])
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let g = Goal {
                     ctx: goal.ctx.clone(),
                     target: params[1].clone(),
@@ -236,8 +245,9 @@ fn apply_tactic(
             _ => Err(ElabError::new("`right` expects a disjunction `P ∨ Q`", *span)),
         },
 
-        STactic::Exfalso(_span) => {
-            let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target);
+        STactic::Exfalso(span) => {
+            let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let g = Goal {
                 ctx: goal.ctx.clone(),
                 target: Rc::new(Val::EmptyS),
@@ -256,13 +266,16 @@ fn apply_tactic(
         STactic::Change(new_ty, span) => {
             let mut ctx = goal.ctx.clone();
             let (nt, _) = elab.elab_type(&mut ctx, new_ty)?;
-            let nv = nbe::eval(&elab.env, &ctx.vals, &nt);
-            if !nbe::conv_subtype(&elab.env, ctx.lvl(), &ctx.types, &nv, &goal.target) {
+            let nv = nbe::eval(&elab.env, &ctx.vals, &nt)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            if !nbe::conv_subtype(&elab.env, ctx.lvl(), &ctx.types, &nv, &goal.target)
+                .map_err(|e| ElabError::new(e.0, *span))?
+            {
                 return Err(ElabError::new(
                     format!(
                         "`change` type `{}` is not definitionally equal to goal `{}`",
                         nt.pretty(&ctx.names),
-                        nbe::quote(&elab.env, ctx.lvl(), &goal.target).pretty(&ctx.names)
+                        fmt_val(&elab.env, ctx.lvl(), &ctx.names, &goal.target)
                     ),
                     *span,
                 ));
@@ -280,11 +293,12 @@ fn apply_tactic(
             name,
             ty,
             proof,
-            ..
+            span,
         } => {
             let mut ctx = goal.ctx.clone();
             let (ty_t, _) = elab.elab_type(&mut ctx, ty)?;
-            let ty_v = nbe::eval(&elab.env, &ctx.vals, &ty_t);
+            let ty_v = nbe::eval(&elab.env, &ctx.vals, &ty_t)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let proof_t = elab.check(&mut ctx, proof, &ty_v)?;
             let mut next_ctx = goal.ctx.clone();
             next_ctx.push(name.clone(), ty_v, BinderKind::Explicit);
@@ -301,10 +315,14 @@ fn apply_tactic(
 
         STactic::Sym(span) => {
             let (ty_sort, ty_v, lhs_v, rhs_v) = extract_goal_eq(&elab.env, &goal.ctx, &goal.target, *span)?;
-            let ty_t = nbe::quote(&elab.env, goal.ctx.lvl(), &ty_v);
-            let lhs_t = nbe::quote(&elab.env, goal.ctx.lvl(), &lhs_v);
-            let rhs_t = nbe::quote(&elab.env, goal.ctx.lvl(), &rhs_v);
-            let rev_goal = nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v, rhs_v, lhs_v);
+            let ty_t = nbe::quote(&elab.env, goal.ctx.lvl(), &ty_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let lhs_t = nbe::quote(&elab.env, goal.ctx.lvl(), &lhs_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let rhs_t = nbe::quote(&elab.env, goal.ctx.lvl(), &rhs_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let rev_goal = nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v, rhs_v, lhs_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             Ok((
                 vec![Goal {
                     ctx: goal.ctx,
@@ -318,18 +336,24 @@ fn apply_tactic(
             let (ty_sort, ty_v, lhs_v, rhs_v) = extract_goal_eq(&elab.env, &goal.ctx, &goal.target, *span)?;
             let mut ctx = goal.ctx.clone();
             let mid_t = elab.check(&mut ctx, mid_expr, &ty_v)?;
-            let mid_v = nbe::eval(&elab.env, &ctx.vals, &mid_t);
-            let ty_t = nbe::quote(&elab.env, ctx.lvl(), &ty_v);
-            let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v);
-            let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v);
+            let mid_v = nbe::eval(&elab.env, &ctx.vals, &mid_t)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let ty_t = nbe::quote(&elab.env, ctx.lvl(), &ty_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
+            let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v)
+                .map_err(|e| ElabError::new(e.0, *span))?;
 
             let g1 = Goal {
                 ctx: goal.ctx.clone(),
-                target: nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v.clone(), lhs_v, mid_v.clone()),
+                target: nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v.clone(), lhs_v, mid_v.clone())
+                    .map_err(|e| ElabError::new(e.0, *span))?,
             };
             let g2 = Goal {
                 ctx: goal.ctx,
-                target: nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v, mid_v, rhs_v),
+                target: nbe::eval_obs_eq(&elab.env, &ty_sort, ty_v, mid_v, rhs_v)
+                    .map_err(|e| ElabError::new(e.0, *span))?,
             };
             Ok((
                 vec![g1, g2],
@@ -349,7 +373,9 @@ fn apply_tactic(
             let mut arg_goals = Vec::new();
             let mut matched = false;
             for _ in 0..16 {
-                if nbe::conv_subtype(&elab.env, ctx.lvl(), &ctx.types, &cur_ty, &goal.target) {
+                if nbe::conv_subtype(&elab.env, ctx.lvl(), &ctx.types, &cur_ty, &goal.target)
+                    .map_err(|e| ElabError::new(e.0, *span))?
+                {
                     matched = true;
                     break;
                 }
@@ -359,7 +385,8 @@ fn apply_tactic(
                             ctx: goal.ctx.clone(),
                             target: dom.clone(),
                         });
-                        cur_ty = nbe::apply_closure(&elab.env, cod, Val::var(ctx.lvl()));
+                        cur_ty = nbe::apply_closure(&elab.env, cod, Val::var(ctx.lvl()))
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                     }
                     _ => break,
                 }
@@ -368,8 +395,8 @@ fn apply_tactic(
                 return Err(ElabError::new(
                     format!(
                         "`apply` failed: conclusion `{}` does not match goal `{}`",
-                        nbe::quote(&elab.env, ctx.lvl(), &cur_ty).pretty(&ctx.names),
-                        nbe::quote(&elab.env, ctx.lvl(), &goal.target).pretty(&ctx.names)
+                        fmt_val(&elab.env, ctx.lvl(), &ctx.names, &cur_ty),
+                        fmt_val(&elab.env, ctx.lvl(), &ctx.names, &goal.target)
                     ),
                     *span,
                 ));
@@ -392,9 +419,11 @@ fn apply_tactic(
             if !p_s.is_sprop() {
                 return Err(ElabError::new("`em` requires a proposition in `SProp`", *span));
             }
-            let p_v = nbe::eval(&elab.env, &ctx.vals, &p_t);
+            let p_v = nbe::eval(&elab.env, &ctx.vals, &p_t)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let not_p_t = Term::pi("_", Sort::SProp, Sort::SProp, p_t.clone(), Rc::new(Term::EmptyS));
-            let not_p_v = nbe::eval(&elab.env, &ctx.vals, &not_p_t);
+            let not_p_v = nbe::eval(&elab.env, &ctx.vals, &not_p_t)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let em_app = Term::app(Term::cnst("em", vec![]), p_t.clone());
             split_on_ors(elab, goal, p_t, p_v, not_p_t, not_p_v, em_app, *span)
         }
@@ -404,8 +433,10 @@ fn apply_tactic(
             let (scrut_t, scrut_ty) = elab.synth(&mut ctx, scrut_expr)?;
             match scrut_ty.as_ref() {
                 Val::Ind { name, params, .. } if name == "OrS" && params.len() == 2 => {
-                    let p_t = nbe::quote(&elab.env, ctx.lvl(), &params[0]);
-                    let q_t = nbe::quote(&elab.env, ctx.lvl(), &params[1]);
+                    let p_t = nbe::quote(&elab.env, ctx.lvl(), &params[0])
+                        .map_err(|e| ElabError::new(e.0, *span))?;
+                    let q_t = nbe::quote(&elab.env, ctx.lvl(), &params[1])
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     split_on_ors(
                         elab,
                         goal,
@@ -418,7 +449,8 @@ fn apply_tactic(
                     )
                 }
                 Val::EmptyS => {
-                    let target_t = nbe::quote(&elab.env, ctx.lvl(), &goal.target);
+                    let target_t = nbe::quote(&elab.env, ctx.lvl(), &goal.target)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     Ok((
                         vec![],
                         Box::new(move |_| {
@@ -430,11 +462,15 @@ fn apply_tactic(
                     ))
                 }
                 Val::Sigma { fst, snd, .. } => {
-                    let fst_t = nbe::quote(&elab.env, ctx.lvl(), fst);
+                    let fst_t = nbe::quote(&elab.env, ctx.lvl(), fst)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let p1 = Rc::new(Term::Fst(scrut_t.clone()));
-                    let p1_v = nbe::eval(&elab.env, &ctx.vals, &p1);
-                    let snd_ty = nbe::apply_closure(&elab.env, snd, p1_v);
-                    let snd_t = nbe::quote(&elab.env, ctx.lvl(), &snd_ty);
+                    let p1_v = nbe::eval(&elab.env, &ctx.vals, &p1)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
+                    let snd_ty = nbe::apply_closure(&elab.env, snd, p1_v)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
+                    let snd_t = nbe::quote(&elab.env, ctx.lvl(), &snd_ty)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let mut next_ctx = goal.ctx.clone();
                     next_ctx.push("h1".to_string(), fst.clone(), BinderKind::Explicit);
                     next_ctx.push("h2".to_string(), snd_ty, BinderKind::Explicit);
@@ -462,7 +498,7 @@ fn apply_tactic(
                 _ => Err(ElabError::new(
                     format!(
                         "`cases` does not support type `{}`",
-                        nbe::quote(&elab.env, ctx.lvl(), &scrut_ty).pretty(&ctx.names)
+                        fmt_val(&elab.env, ctx.lvl(), &ctx.names, &scrut_ty)
                     ),
                     *span,
                 )),
@@ -508,20 +544,23 @@ fn apply_tactic(
                 .get_inductive(ind_name)
                 .ok_or_else(|| ElabError::new("inductive missing", *span))?;
 
-            let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target);
+            let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let mut kctx = goal.ctx.to_kernel_ctx();
             let motive_sort = kernel::check_type(&elab.env, &mut kctx, &target_t)
                 .map_err(|e| ElabError::new(e.0, *span))?;
 
             // Abstract `var_ix` out of `target_t` to form `motive : Ind params → Sort`!
-            let var_ty_t = nbe::quote(&elab.env, goal.ctx.lvl(), &var_ty);
+            let var_ty_t = nbe::quote(&elab.env, goal.ctx.lvl(), &var_ty)
+                .map_err(|e| ElabError::new(e.0, *span))?;
             let abstracted_target = abstract_var(&target_t, var_ix, 0);
             let motive = Term::lam(var.clone(), var_ty_t, abstracted_target);
 
             let param_terms: Vec<Rc<Term>> = params
                 .iter()
                 .map(|p| nbe::quote(&elab.env, goal.ctx.lvl(), p))
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|e| ElabError::new(e.0, *span))?;
 
             let mut subgoals = Vec::new();
             let mut branch_binders_list: Vec<Vec<(String, Rc<Term>)>> = Vec::new();
@@ -535,7 +574,8 @@ fn apply_tactic(
                     &motive,
                     ci,
                 );
-                let mut cur_bty = nbe::eval(&elab.env, &goal.ctx.vals, &branch_ty_t);
+                let mut cur_bty = nbe::eval(&elab.env, &goal.ctx.vals, &branch_ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let mut bctx = goal.ctx.clone();
                 let mut bbinders = Vec::new();
 
@@ -543,11 +583,13 @@ fn apply_tactic(
                     let Val::Pi { dom, cod, .. } = cur_bty.as_ref() else {
                         return Err(ElabError::new("internal induction branch error", *span));
                     };
-                    let dt = nbe::quote(&elab.env, bctx.lvl(), dom);
+                    let dt = nbe::quote(&elab.env, bctx.lvl(), dom)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let vv = Val::var(bctx.lvl());
                     bctx.push(field.name.clone(), dom.clone(), BinderKind::Explicit);
                     bbinders.push((field.name.clone(), dt));
-                    cur_bty = nbe::apply_closure(&elab.env, cod, vv);
+                    cur_bty = nbe::apply_closure(&elab.env, cod, vv)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
 
                     if field.rec_shape.is_rec() {
                         let Val::Pi {
@@ -559,11 +601,13 @@ fn apply_tactic(
                             return Err(ElabError::new("internal induction IH error", *span));
                         };
                         let ih_name = "ih".to_string();
-                        let idt = nbe::quote(&elab.env, bctx.lvl(), idom);
+                        let idt = nbe::quote(&elab.env, bctx.lvl(), idom)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                         let iv = Val::var(bctx.lvl());
                         bctx.push(ih_name.clone(), idom.clone(), BinderKind::Explicit);
                         bbinders.push((ih_name, idt));
-                        cur_bty = nbe::apply_closure(&elab.env, icod, iv);
+                        cur_bty = nbe::apply_closure(&elab.env, icod, iv)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                     }
                 }
                 subgoals.push(Goal {
@@ -717,7 +761,8 @@ fn split_on_ors(
     scrut_t: Rc<Term>,
     span: Span,
 ) -> Result<(Vec<Goal>, Builder), ElabError> {
-    let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target);
+    let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target)
+        .map_err(|e| ElabError::new(e.0, span))?;
     let mut kctx = goal.ctx.to_kernel_ctx();
     let target_sort = kernel::check_type(&elab.env, &mut kctx, &target_t)
         .map_err(|e| ElabError::new(e.0, span))?;
@@ -781,7 +826,8 @@ fn induct_on_quot_term(
         return Err(ElabError::new("expected a Quotient type", span));
     };
 
-    let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target);
+    let target_t = nbe::quote(&elab.env, goal.ctx.lvl(), &goal.target)
+        .map_err(|e| ElabError::new(e.0, span))?;
     let mut kctx = goal.ctx.to_kernel_ctx();
     let target_sort = kernel::check_type(&elab.env, &mut kctx, &target_t)
         .map_err(|e| ElabError::new(e.0, span))?;
@@ -792,10 +838,14 @@ fn induct_on_quot_term(
         ));
     }
 
-    let base_t = nbe::quote(&elab.env, goal.ctx.lvl(), base_ty);
-    let rel_t = nbe::quote(&elab.env, goal.ctx.lvl(), rel);
-    let equiv_t = nbe::quote(&elab.env, goal.ctx.lvl(), equiv);
-    let quot_t = nbe::quote(&elab.env, goal.ctx.lvl(), &scrut_ty);
+    let base_t = nbe::quote(&elab.env, goal.ctx.lvl(), base_ty)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let rel_t = nbe::quote(&elab.env, goal.ctx.lvl(), rel)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let equiv_t = nbe::quote(&elab.env, goal.ctx.lvl(), equiv)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let quot_t = nbe::quote(&elab.env, goal.ctx.lvl(), &scrut_ty)
+        .map_err(|e| ElabError::new(e.0, span))?;
 
     let (vname, motive) = if let Some((vn, var_lvl)) = var_info {
         let var_ix = goal.ctx.lvl() - 1 - var_lvl;
@@ -816,8 +866,10 @@ fn induct_on_quot_term(
         equiv: equiv.clone(),
         val: a_val,
     });
-    let motive_v = nbe::eval(&elab.env, &goal.ctx.vals, &motive);
-    let new_target = nbe::apply(&elab.env, motive_v, mk_val);
+    let motive_v = nbe::eval(&elab.env, &goal.ctx.vals, &motive)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let new_target = nbe::apply(&elab.env, motive_v, mk_val)
+        .map_err(|e| ElabError::new(e.0, span))?;
 
     // Since motive_sort is SProp, `resp` is trivially `λ a b r, tt_s`!
     let resp = Term::lam(
@@ -867,9 +919,12 @@ fn apply_single_rewrite(
     let (eq_t, eq_ty) = elab.synth(&mut ctx, eq_expr)?;
     let (ty_sort, ty_v, lhs_v, rhs_v) = extract_goal_eq(&elab.env, &ctx, &eq_ty, span)?;
 
-    let ty_t = nbe::quote(&elab.env, ctx.lvl(), &ty_v);
-    let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v);
-    let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v);
+    let ty_t = nbe::quote(&elab.env, ctx.lvl(), &ty_v)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v)
+        .map_err(|e| ElabError::new(e.0, span))?;
 
     // `from` is what we find in goal and replace with `to`;
     // `SubstS` needs a proof of `to ~ from` to transport `motive to -> motive from`!
@@ -883,7 +938,8 @@ fn apply_single_rewrite(
         )
     };
 
-    let target_t = nbe::quote(&elab.env, ctx.lvl(), &goal.target);
+    let target_t = nbe::quote(&elab.env, ctx.lvl(), &goal.target)
+        .map_err(|e| ElabError::new(e.0, span))?;
     let (motive_body, replaced) = replace_subterm_with_var0(&target_t, &from_t, 0);
     if !replaced {
         return Err(ElabError::new(
@@ -898,7 +954,8 @@ fn apply_single_rewrite(
 
     let motive = Term::lam("_rw", ty_t.clone(), motive_body);
     let new_target_t = Term::app(motive.clone(), to_t.clone());
-    let new_target_v = nbe::eval(&elab.env, &ctx.vals, &new_target_t);
+    let new_target_v = nbe::eval(&elab.env, &ctx.vals, &new_target_t)
+        .map_err(|e| ElabError::new(e.0, span))?;
 
     let next_goal = Goal {
         ctx: goal.ctx,
@@ -940,7 +997,7 @@ fn extract_goal_eq(
     Err(ElabError::new(
         format!(
             "expected an equality `a ~ b`, got `{}`",
-            nbe::quote(genv, ctx.lvl(), val).pretty(&ctx.names)
+            fmt_val(genv, ctx.lvl(), &ctx.names, val)
         ),
         span,
     ))
@@ -1767,8 +1824,10 @@ fn solve_omega(
         ));
     }
 
-    let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v);
-    let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v);
+    let lhs_t = nbe::quote(&elab.env, ctx.lvl(), &lhs_v)
+        .map_err(|e| ElabError::new(e.0, span))?;
+    let rhs_t = nbe::quote(&elab.env, ctx.lvl(), &rhs_v)
+        .map_err(|e| ElabError::new(e.0, span))?;
 
     // 1. Direct rearrangement without hypotheses
     if let Some(p) = prove_nat_rearrange(&lhs_t, &rhs_t) {
@@ -1782,8 +1841,10 @@ fn solve_omega(
             if let Neutral::ObsEq { ty, lhs, rhs, .. } = n.as_ref() {
                 if matches!(ty.as_ref(), Val::Ind { name, .. } if name == "Nat") {
                     let ix = ctx.lvl() - 1 - lvl;
-                    let hl = nbe::quote(&elab.env, ctx.lvl(), lhs);
-                    let hr = nbe::quote(&elab.env, ctx.lvl(), rhs);
+                    let hl = nbe::quote(&elab.env, ctx.lvl(), lhs)
+                        .map_err(|e| ElabError::new(e.0, span))?;
+                    let hr = nbe::quote(&elab.env, ctx.lvl(), rhs)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     let hvar = Term::var(ix);
                     hyps.push((hvar.clone(), hl.clone(), hr.clone()));
                     hyps.push((nat_sym(&hl, &hr, hvar), hr, hl));

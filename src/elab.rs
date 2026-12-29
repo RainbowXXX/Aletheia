@@ -45,6 +45,18 @@ impl std::fmt::Display for ElabError {
 
 impl std::error::Error for ElabError {}
 
+impl From<crate::kernel::KernelError> for ElabError {
+    fn from(e: crate::kernel::KernelError) -> Self {
+        ElabError::plain(e.0)
+    }
+}
+
+pub(crate) fn fmt_val(env: &Environment, lvl: usize, names: &[String], v: &Val) -> String {
+    nbe::quote(env, lvl, v)
+        .map(|t| t.pretty(names))
+        .unwrap_or_else(|e| format!("<unquotable: {e}>"))
+}
+
 #[derive(Clone, Debug)]
 pub struct StructureInfo {
     pub name: String,
@@ -136,6 +148,7 @@ impl ElabCtx {
             names: self.names.clone(),
             types: self.types.clone(),
             vals: self.vals.clone(),
+            fuel: nbe::Fuel::default_budget(),
         }
     }
 }
@@ -274,7 +287,8 @@ impl ElabState {
                 } else {
                     // Infer return type from body
                     let (_, inferred_val) = self.synth(&mut ctx, body)?;
-                    let t_term = nbe::quote(&self.env, ctx.lvl(), &inferred_val);
+                    let t_term = nbe::quote(&self.env, ctx.lvl(), &inferred_val)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let mut kctx = ctx.to_kernel_ctx();
                     let s = kernel::check_type(&self.env, &mut kctx, &t_term)
                         .map_err(|e| ElabError::new(e.0, *span))?;
@@ -295,7 +309,8 @@ impl ElabState {
                 )? {
                     rec_term
                 } else {
-                    let ret_ty_val = nbe::eval(&self.env, &ctx.vals, &ret_ty_term);
+                    let ret_ty_val = nbe::eval(&self.env, &ctx.vals, &ret_ty_term)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let inner_body = self.check(&mut ctx, body, &ret_ty_val)?;
                     wrap_lam(flat_binders, inner_body)
                 };
@@ -463,7 +478,8 @@ impl ElabState {
                 let saved = ctx.lvl();
                 for sf in fields {
                     let (fty, fsort) = self.elab_type(&mut ctx, &sf.ty)?;
-                    let fval = nbe::eval(&self.env, &ctx.vals, &fty);
+                    let fval = nbe::eval(&self.env, &ctx.vals, &fty)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     ctx.push(sf.name.clone(), fval, BinderKind::Explicit);
                     field_names.push(sf.name.clone());
                     field_decls.push(FieldDecl {
@@ -620,7 +636,8 @@ impl ElabState {
                 let mut ctx = ElabCtx::new();
                 let (flat_binders, binder_kinds) = self.elab_binders(&mut ctx, binders)?;
                 let (class_ty_term, class_sort) = self.elab_type(&mut ctx, class_ty)?;
-                let class_ty_val = nbe::eval(&self.env, &ctx.vals, &class_ty_term);
+                let class_ty_val = nbe::eval(&self.env, &ctx.vals, &class_ty_term)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
 
                 let (class_name, class_levels, class_params) = match class_ty_val.as_ref() {
                     Val::Ind {
@@ -661,7 +678,11 @@ impl ElabState {
 
                 let mut ctor_app = Term::cnst(sinfo.ctor_name.clone(), class_levels.clone());
                 for p in &class_params {
-                    ctor_app = Term::app(ctor_app, nbe::quote(&self.env, ctx.lvl(), p));
+                    ctor_app = Term::app(
+                        ctor_app,
+                        nbe::quote(&self.env, ctx.lvl(), p)
+                            .map_err(|e| ElabError::new(e.0, *span))?,
+                    );
                 }
 
                 let mut fenv = class_params.clone();
@@ -672,10 +693,11 @@ impl ElabState {
                             *span,
                         )
                     })?;
-                    let expected_fty =
-                        nbe::eval(&self.env, &fenv, &fdecl.ty.subst_levels(&lmap));
+                    let expected_fty = nbe::eval(&self.env, &fenv, &fdecl.ty.subst_levels(&lmap))
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let fterm = self.check(&mut ctx, sexpr, &expected_fty)?;
-                    let fval = nbe::eval(&self.env, &ctx.vals, &fterm);
+                    let fval = nbe::eval(&self.env, &ctx.vals, &fterm)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     fenv.push(fval);
                     ctor_app = Term::app(ctor_app, fterm);
                 }
@@ -728,7 +750,8 @@ impl ElabState {
                         *span,
                     ));
                 };
-                let base_val = nbe::eval(&self.env, &ctx.vals, &base_term);
+                let base_val = nbe::eval(&self.env, &ctx.vals, &base_term)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let rel_expected = Val::Pi {
                     name: "_".to_string(),
                     dom_sort: Sort::Type(lvl.clone()),
@@ -744,7 +767,8 @@ impl ElabState {
                 };
                 let rel_term = self.check(&mut ctx, rel, &Rc::new(rel_expected))?;
                 let equiv_ty_term = kernel::build_is_equiv_rel_type(&lvl, &base_term, &rel_term);
-                let equiv_ty_val = nbe::eval(&self.env, &ctx.vals, &equiv_ty_term);
+                let equiv_ty_val = nbe::eval(&self.env, &ctx.vals, &equiv_ty_term)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let equiv_term = self.check(&mut ctx, equiv, &equiv_ty_val)?;
 
                 // Register `equiv` as an opaque `theorem` in `SProp` so it is kernel-checked ONCE
@@ -811,7 +835,8 @@ impl ElabState {
             SDecl::Check(expr, span) => {
                 if let SExpr::Var(name, ls, _) = expr {
                     let (term, ty_val) = self.resolve_const(name, ls, *span)?;
-                    let ty_term = nbe::quote(&self.env, 0, &ty_val);
+                    let ty_term = nbe::quote(&self.env, 0, &ty_val)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     self.outputs.push(format!(
                         "#check {} : {}",
                         term.pretty(&[]),
@@ -821,7 +846,8 @@ impl ElabState {
                 }
                 let mut ctx = ElabCtx::new();
                 let (term, ty_val) = self.synth(&mut ctx, expr)?;
-                let ty_term = nbe::quote(&self.env, 0, &ty_val);
+                let ty_term = nbe::quote(&self.env, 0, &ty_val)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 self.outputs.push(format!(
                     "#check {} : {}",
                     term.pretty(&[]),
@@ -830,10 +856,11 @@ impl ElabState {
                 Ok(())
             }
 
-            SDecl::Eval(expr, _span) => {
+            SDecl::Eval(expr, span) => {
                 let mut ctx = ElabCtx::new();
                 let (term, _ty_val) = self.synth(&mut ctx, expr)?;
-                let nf = nbe::normalize(&self.env, &term);
+                let nf = nbe::normalize(&self.env, &term)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 self.outputs.push(format!("#eval {}", nf.pretty(&[])));
                 Ok(())
             }
@@ -928,10 +955,12 @@ impl ElabState {
         // Build context up to `rec_idx` (exclusive)
         let mut ctx = ElabCtx::new();
         for (n, _, t) in &flat_binders[..rec_idx] {
-            let tv = nbe::eval(&self.env, &ctx.vals, t);
+            let tv = nbe::eval(&self.env, &ctx.vals, t)
+                .map_err(|e| ElabError::new(e.0, span))?;
             ctx.push(n.clone(), tv, BinderKind::Explicit);
         }
-        let scrut_ty_val = nbe::eval(&self.env, &ctx.vals, &flat_binders[rec_idx].2);
+        let scrut_ty_val = nbe::eval(&self.env, &ctx.vals, &flat_binders[rec_idx].2)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let Val::Ind {
             name: ind_name,
             levels,
@@ -963,7 +992,8 @@ impl ElabState {
         let param_terms: Vec<Rc<Term>> = params
             .iter()
             .map(|p| nbe::quote(&self.env, ctx.lvl(), p))
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(|e| ElabError::new(e.0, span))?;
 
         // Elaborate each constructor arm!
         let lmap: BTreeMap<String, Rc<Level>> = ind
@@ -992,7 +1022,8 @@ impl ElabState {
 
             // Push constructor field binders + IH binders into `ctx`
             let saved = ctx.lvl();
-            let mut cur_branch_ty = nbe::eval(&self.env, &ctx.vals, &branch_ty_term);
+            let mut cur_branch_ty = nbe::eval(&self.env, &ctx.vals, &branch_ty_term)
+                .map_err(|e| ElabError::new(e.0, arm.span))?;
             let mut branch_binders: Vec<(String, Rc<Term>)> = Vec::new();
             let mut ih_map = HashMap::new();
             let pat_vars = extract_pattern_vars(&arm.pat, ctor.fields.len());
@@ -1005,11 +1036,13 @@ impl ElabState {
                 let Val::Pi { dom, cod, .. } = cur_branch_ty.as_ref() else {
                     return Err(ElabError::new("internal error in branch type", arm.span));
                 };
-                let dom_term = nbe::quote(&self.env, ctx.lvl(), dom);
+                let dom_term = nbe::quote(&self.env, ctx.lvl(), dom)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
                 let var_val = Val::var(ctx.lvl());
                 ctx.push(var_name.clone(), dom.clone(), BinderKind::Explicit);
                 branch_binders.push((var_name.clone(), dom_term));
-                cur_branch_ty = nbe::apply_closure(&self.env, cod, var_val);
+                cur_branch_ty = nbe::apply_closure(&self.env, cod, var_val)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
 
                 if field.rec_shape.is_rec() {
                     let Val::Pi { dom: ih_dom, cod: ih_cod, .. } = cur_branch_ty.as_ref() else {
@@ -1017,12 +1050,14 @@ impl ElabState {
                     };
                     let ih_lvl = ctx.lvl();
                     let ih_name = format!("__ih_{var_name}");
-                    let ih_dom_term = nbe::quote(&self.env, ctx.lvl(), ih_dom);
+                    let ih_dom_term = nbe::quote(&self.env, ctx.lvl(), ih_dom)
+                        .map_err(|e| ElabError::new(e.0, arm.span))?;
                     let ih_val = Val::var(ih_lvl);
                     ctx.push(ih_name.clone(), ih_dom.clone(), BinderKind::Explicit);
                     branch_binders.push((ih_name, ih_dom_term));
                     ih_map.insert(var_name, (ih_lvl, field.rec_shape.arity()));
-                    cur_branch_ty = nbe::apply_closure(&self.env, ih_cod, ih_val);
+                    cur_branch_ty = nbe::apply_closure(&self.env, ih_cod, ih_val)
+                        .map_err(|e| ElabError::new(e.0, arm.span))?;
                 }
             }
 
@@ -1032,11 +1067,13 @@ impl ElabState {
                 let Val::Pi { dom, cod, .. } = cur_branch_ty.as_ref() else {
                     return Err(ElabError::new("internal error pushing trailing param", arm.span));
                 };
-                let dom_term = nbe::quote(&self.env, ctx.lvl(), dom);
+                let dom_term = nbe::quote(&self.env, ctx.lvl(), dom)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
                 let tv = Val::var(ctx.lvl());
                 ctx.push(tname.clone(), dom.clone(), BinderKind::Explicit);
                 trailing_binders.push((tname.clone(), dom_term));
-                cur_branch_ty = nbe::apply_closure(&self.env, cod, tv);
+                cur_branch_ty = nbe::apply_closure(&self.env, cod, tv)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
             }
 
             let rec_explicit_idx = binder_kinds[..rec_idx]
@@ -1111,7 +1148,8 @@ impl ElabState {
                 ElabError::new("binder requires explicit type annotation here", b.span)
             })?;
             let (ty_term, ty_sort) = self.elab_type(ctx, ty_expr)?;
-            let ty_val = nbe::eval(&self.env, &ctx.vals, &ty_term);
+            let ty_val = nbe::eval(&self.env, &ctx.vals, &ty_term)
+                .map_err(|e| ElabError::new(e.0, b.span))?;
             for (idx, name) in b.names.iter().enumerate() {
                 // Shift `ty_term` for subsequent names in the same group `(a b : Nat)`!
                 let shifted_ty = ty_term.shift(idx as isize, 0);
@@ -1136,7 +1174,7 @@ impl ElabState {
                 format!(
                     "expected a type (SProp or Type), got `{}` of type `{}`",
                     term.pretty(&ctx.names),
-                    nbe::quote(&self.env, ctx.lvl(), &ty_val).pretty(&ctx.names)
+                    fmt_val(&self.env, ctx.lvl(), &ctx.names, &ty_val)
                 ),
                 expr.span(),
             )),
@@ -1160,15 +1198,17 @@ impl ElabState {
         expected: &Rc<Val>,
     ) -> Result<Rc<Term>, ElabError> {
         let (term, inferred) = self.elab_expr(ctx, expr, Some(expected))?;
-        if nbe::conv_subtype(&self.env, ctx.lvl(), &ctx.types, &inferred, expected) {
+        if nbe::conv_subtype(&self.env, ctx.lvl(), &ctx.types, &inferred, expected)
+            .map_err(|e| ElabError::new(e.0, expr.span()))?
+        {
             Ok(term)
         } else {
             Err(ElabError::new(
                 format!(
                     "type mismatch for `{}`:\n  expected: {}\n  inferred: {}",
                     term.pretty(&ctx.names),
-                    nbe::quote(&self.env, ctx.lvl(), expected).pretty(&ctx.names),
-                    nbe::quote(&self.env, ctx.lvl(), &inferred).pretty(&ctx.names)
+                    fmt_val(&self.env, ctx.lvl(), &ctx.names, expected),
+                    fmt_val(&self.env, ctx.lvl(), &ctx.names, &inferred)
                 ),
                 expr.span(),
             ))
@@ -1193,7 +1233,8 @@ impl ElabState {
                 for _ in 0..*n {
                     t = Term::app(Term::cnst("Nat.succ", vec![]), t);
                 }
-                let nat_val = nbe::eval(&self.env, &[], &Term::cnst("Nat", vec![]));
+                let nat_val = nbe::eval(&self.env, &[], &Term::cnst("Nat", vec![]))
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 Ok((t, nat_val))
             }
 
@@ -1210,10 +1251,11 @@ impl ElabState {
             SExpr::TtS(_) => Ok((Rc::new(Term::TtS), Rc::new(Val::UnitS))),
             SExpr::EmptyS(_) => Ok((Rc::new(Term::EmptyS), Rc::new(Val::Sort(Sort::SProp)))),
 
-            SExpr::Exfalso(ty_e, proof_e, _) => {
+            SExpr::Exfalso(ty_e, proof_e, span) => {
                 let (ty_t, _) = self.elab_type(ctx, ty_e)?;
                 let proof_t = self.check(ctx, proof_e, &Rc::new(Val::EmptyS))?;
-                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t);
+                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 Ok((
                     Rc::new(Term::Exfalso {
                         target_ty: ty_t,
@@ -1247,16 +1289,22 @@ impl ElabState {
                 };
                 let (eq_t, eq_ty) = self.synth(ctx, eq)?;
                 let (lhs_v, rhs_v) = extract_eq_endpoints(&self.env, ctx, &eq_ty, *span)?;
-                let motive_v = nbe::eval(&self.env, &ctx.vals, &motive_t);
-                let p_lhs = nbe::apply(&self.env, motive_v.clone(), lhs_v.clone());
+                let motive_v = nbe::eval(&self.env, &ctx.vals, &motive_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
+                let p_lhs = nbe::apply(&self.env, motive_v.clone(), lhs_v.clone())
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let proof_t = self.check(ctx, proof, &p_lhs)?;
-                let p_rhs = nbe::apply(&self.env, motive_v, rhs_v.clone());
+                let p_rhs = nbe::apply(&self.env, motive_v, rhs_v.clone())
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let term = Rc::new(Term::SubstS {
                     ty_sort: dom_sort.clone(),
-                    ty: nbe::quote(&self.env, ctx.lvl(), ty_v),
+                    ty: nbe::quote(&self.env, ctx.lvl(), ty_v)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
                     motive: motive_t,
-                    lhs: nbe::quote(&self.env, ctx.lvl(), &lhs_v),
-                    rhs: nbe::quote(&self.env, ctx.lvl(), &rhs_v),
+                    lhs: nbe::quote(&self.env, ctx.lvl(), &lhs_v)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
+                    rhs: nbe::quote(&self.env, ctx.lvl(), &rhs_v)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
                     eq: eq_t,
                     proof: proof_t,
                 });
@@ -1275,15 +1323,18 @@ impl ElabState {
                 let Sort::Type(lvl) = from_s else {
                     return Err(ElabError::new("cast source type must live in `Type u`", *span));
                 };
-                let from_v = nbe::eval(&self.env, &ctx.vals, &from_t);
-                let to_v = nbe::eval(&self.env, &ctx.vals, &to_t);
+                let from_v = nbe::eval(&self.env, &ctx.vals, &from_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
+                let to_v = nbe::eval(&self.env, &ctx.vals, &to_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let eq_expected = nbe::eval_obs_eq(
                     &self.env,
                     &Sort::Type(Level::succ(lvl.clone())),
                     Rc::new(Val::Sort(Sort::Type(lvl.clone()))),
                     from_v.clone(),
                     to_v.clone(),
-                );
+                )
+                .map_err(|e| ElabError::new(e.0, *span))?;
                 let eq_t = self.check(ctx, eq, &eq_expected)?;
                 let val_t = self.check(ctx, val, &from_v)?;
                 Ok((
@@ -1300,7 +1351,8 @@ impl ElabState {
 
             SExpr::CastRefl(val_e, span) => {
                 let (val_t, ty_v) = self.synth(ctx, val_e)?;
-                let ty_t = nbe::quote(&self.env, ctx.lvl(), &ty_v);
+                let ty_t = nbe::quote(&self.env, ctx.lvl(), &ty_v)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let mut kctx = ctx.to_kernel_ctx();
                 let Sort::Type(lvl) = kernel::check_type(&self.env, &mut kctx, &ty_t)
                     .map_err(|e| ElabError::new(e.0, *span))?
@@ -1324,16 +1376,18 @@ impl ElabState {
                 Ok((term, out_ty))
             }
 
-            SExpr::Ann(e, t, _) => {
+            SExpr::Ann(e, t, span) => {
                 let (ty_t, _) = self.elab_type(ctx, t)?;
-                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t);
+                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let term = self.check(ctx, e, &ty_v)?;
                 Ok((term, ty_v))
             }
 
-            SExpr::Arrow(dom, cod, _) => {
+            SExpr::Arrow(dom, cod, span) => {
                 let (d_t, d_s) = self.elab_type(ctx, dom)?;
-                let d_v = nbe::eval(&self.env, &ctx.vals, &d_t);
+                let d_v = nbe::eval(&self.env, &ctx.vals, &d_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 ctx.push("_".to_string(), d_v, BinderKind::Explicit);
                 let (c_t, c_s) = self.elab_type(ctx, cod)?;
                 ctx.pop();
@@ -1360,10 +1414,14 @@ impl ElabState {
             }
 
             SExpr::Sigma {
-                name, fst, snd, ..
+                name,
+                fst,
+                snd,
+                span,
             } => {
                 let (f_t, f_s) = self.elab_type(ctx, fst)?;
-                let f_v = nbe::eval(&self.env, &ctx.vals, &f_t);
+                let f_v = nbe::eval(&self.env, &ctx.vals, &f_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 ctx.push(name.clone(), f_v, BinderKind::Explicit);
                 let (s_t, s_s) = self.elab_type(ctx, snd)?;
                 ctx.pop();
@@ -1438,10 +1496,13 @@ impl ElabState {
                     match exp.as_ref() {
                         Val::Sigma { fst, snd, .. } => {
                             let a_t = self.check(ctx, a, fst)?;
-                            let a_v = nbe::eval(&self.env, &ctx.vals, &a_t);
-                            let b_ty = nbe::apply_closure(&self.env, snd, a_v);
+                            let a_v = nbe::eval(&self.env, &ctx.vals, &a_t)
+                                .map_err(|e| ElabError::new(e.0, *span))?;
+                            let b_ty = nbe::apply_closure(&self.env, snd, a_v)
+                                .map_err(|e| ElabError::new(e.0, *span))?;
                             let b_t = self.check(ctx, b, &b_ty)?;
-                            let sig_t = nbe::quote(&self.env, ctx.lvl(), exp);
+                            let sig_t = nbe::quote(&self.env, ctx.lvl(), exp)
+                                .map_err(|e| ElabError::new(e.0, *span))?;
                             return Ok((
                                 Rc::new(Term::Pair {
                                     fst: a_t,
@@ -1471,18 +1532,27 @@ impl ElabState {
                                         &self.env,
                                         &fenv,
                                         &ctor.fields[0].ty.subst_levels(&lmap),
-                                    );
+                                    )
+                                    .map_err(|e| ElabError::new(e.0, *span))?;
                                     let a_t = self.check(ctx, a, &f0_ty)?;
-                                    fenv.push(nbe::eval(&self.env, &ctx.vals, &a_t));
+                                    fenv.push(
+                                        nbe::eval(&self.env, &ctx.vals, &a_t)
+                                            .map_err(|e| ElabError::new(e.0, *span))?,
+                                    );
                                     let f1_ty = nbe::eval(
                                         &self.env,
                                         &fenv,
                                         &ctor.fields[1].ty.subst_levels(&lmap),
-                                    );
+                                    )
+                                    .map_err(|e| ElabError::new(e.0, *span))?;
                                     let b_t = self.check(ctx, b, &f1_ty)?;
                                     let mut app = Term::cnst(ctor.name.clone(), levels.clone());
                                     for p in params {
-                                        app = Term::app(app, nbe::quote(&self.env, ctx.lvl(), p));
+                                        app = Term::app(
+                                            app,
+                                            nbe::quote(&self.env, ctx.lvl(), p)
+                                                .map_err(|e| ElabError::new(e.0, *span))?,
+                                        );
                                     }
                                     app = Term::app(Term::app(app, a_t), b_t);
                                     return Ok((app, exp.clone()));
@@ -1495,15 +1565,18 @@ impl ElabState {
                 // Synthesize non-dependent pair `(a, b) : A × B`
                 let (a_t, a_ty) = self.synth(ctx, a)?;
                 let (b_t, b_ty) = self.synth(ctx, b)?;
-                let a_ty_t = nbe::quote(&self.env, ctx.lvl(), &a_ty);
-                let b_ty_t = nbe::quote(&self.env, ctx.lvl(), &b_ty);
+                let a_ty_t = nbe::quote(&self.env, ctx.lvl(), &a_ty)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
+                let b_ty_t = nbe::quote(&self.env, ctx.lvl(), &b_ty)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let mut kctx = ctx.to_kernel_ctx();
                 let a_s = kernel::check_type(&self.env, &mut kctx, &a_ty_t)
                     .map_err(|e| ElabError::new(e.0, *span))?;
                 let b_s = kernel::check_type(&self.env, &mut kctx, &b_ty_t)
                     .map_err(|e| ElabError::new(e.0, *span))?;
                 let sig_t = Term::sigma("_", a_s, b_s, a_ty_t, b_ty_t.shift(1, 0));
-                let sig_v = nbe::eval(&self.env, &ctx.vals, &sig_t);
+                let sig_v = nbe::eval(&self.env, &ctx.vals, &sig_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 Ok((
                     Rc::new(Term::Pair {
                         fst: a_t,
@@ -1526,8 +1599,11 @@ impl ElabState {
                 let (pt, pty) = self.synth(ctx, p)?;
                 match pty.as_ref() {
                     Val::Sigma { snd, .. } => {
-                        let pv = nbe::eval(&self.env, &ctx.vals, &pt);
-                        let b_ty = nbe::apply_closure(&self.env, snd, nbe::proj_fst(pv));
+                        let pv = nbe::eval(&self.env, &ctx.vals, &pt)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
+                        let pfst = nbe::proj_fst(pv).map_err(|e| ElabError::new(e.0, *span))?;
+                        let b_ty = nbe::apply_closure(&self.env, snd, pfst)
+                            .map_err(|e| ElabError::new(e.0, *span))?;
                         Ok((Rc::new(Term::Snd(pt)), b_ty))
                     }
                     _ => Err(ElabError::new("`.2` expects a pair / Sigma type", *span)),
@@ -1551,7 +1627,11 @@ impl ElabState {
                         }
                         let mut app = Term::cnst(proj_name, levels.clone());
                         for p in params {
-                            app = Term::app(app, nbe::quote(&self.env, ctx.lvl(), p));
+                            app = Term::app(
+                                app,
+                                nbe::quote(&self.env, ctx.lvl(), p)
+                                    .map_err(|e| ElabError::new(e.0, *span))?,
+                            );
                         }
                         app = Term::app(app, obj_t);
                         let mut kctx = ctx.to_kernel_ctx();
@@ -1569,14 +1649,16 @@ impl ElabState {
             SExpr::ObsEq { ty, lhs, rhs, span } => {
                 let (ty_t, ty_s, lhs_t, rhs_t) = if let Some(te) = ty {
                     let (tt, ts) = self.elab_type(ctx, te)?;
-                    let tv = nbe::eval(&self.env, &ctx.vals, &tt);
+                    let tv = nbe::eval(&self.env, &ctx.vals, &tt)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let lt = self.check(ctx, lhs, &tv)?;
                     let rt = self.check(ctx, rhs, &tv)?;
                     (tt, ts, lt, rt)
                 } else {
                     let (lt, lty) = self.synth(ctx, lhs)?;
                     let rt = self.check(ctx, rhs, &lty)?;
-                    let tt = nbe::quote(&self.env, ctx.lvl(), &lty);
+                    let tt = nbe::quote(&self.env, ctx.lvl(), &lty)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let mut kctx = ctx.to_kernel_ctx();
                     let ts = kernel::check_type(&self.env, &mut kctx, &tt)
                         .map_err(|e| ElabError::new(e.0, *span))?;
@@ -1608,7 +1690,7 @@ impl ElabState {
                                 return Err(ElabError::new(
                                     format!(
                                         "no `+` (`Add` instance) found for type `{}`",
-                                        nbe::quote(&self.env, ctx.lvl(), &lty).pretty(&ctx.names)
+                                        fmt_val(&self.env, ctx.lvl(), &ctx.names, &lty)
                                     ),
                                     *span,
                                 ))
@@ -1625,7 +1707,7 @@ impl ElabState {
                                 return Err(ElabError::new(
                                     format!(
                                         "no `*` (`Mul` instance) found for type `{}`",
-                                        nbe::quote(&self.env, ctx.lvl(), &lty).pretty(&ctx.names)
+                                        fmt_val(&self.env, ctx.lvl(), &ctx.names, &lty)
                                     ),
                                     *span,
                                 ))
@@ -1648,7 +1730,8 @@ impl ElabState {
                 let Sort::Type(lvl) = ty_s else {
                     return Err(ElabError::new("Quot base type must live in Type u", *span));
                 };
-                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t);
+                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let rel_ty = Val::Pi {
                     name: "_".to_string(),
                     dom_sort: Sort::Type(lvl.clone()),
@@ -1664,7 +1747,8 @@ impl ElabState {
                 };
                 let rel_t = self.check(ctx, rel, &Rc::new(rel_ty))?;
                 let eq_ty_t = kernel::build_is_equiv_rel_type(&lvl, &ty_t, &rel_t);
-                let eq_ty_v = nbe::eval(&self.env, &ctx.vals, &eq_ty_t);
+                let eq_ty_v = nbe::eval(&self.env, &ctx.vals, &eq_ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let eq_t = self.check(ctx, equiv, &eq_ty_v)?;
                 Ok((
                     Rc::new(Term::Quot {
@@ -1691,7 +1775,7 @@ impl ElabState {
                     return Err(ElabError::new(
                         format!(
                             "`⟦...⟧` expects a Quotient type, got `{}`",
-                            nbe::quote(&self.env, ctx.lvl(), exp).pretty(&ctx.names)
+                            fmt_val(&self.env, ctx.lvl(), &ctx.names, exp)
                         ),
                         *span,
                     ));
@@ -1699,9 +1783,12 @@ impl ElabState {
                 let val_t = self.check(ctx, inner, ty)?;
                 let term = Rc::new(Term::QuotMk {
                     level: level.clone(),
-                    ty: nbe::quote(&self.env, ctx.lvl(), ty),
-                    rel: nbe::quote(&self.env, ctx.lvl(), rel),
-                    equiv: nbe::quote(&self.env, ctx.lvl(), equiv),
+                    ty: nbe::quote(&self.env, ctx.lvl(), ty)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
+                    rel: nbe::quote(&self.env, ctx.lvl(), rel)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
+                    equiv: nbe::quote(&self.env, ctx.lvl(), equiv)
+                        .map_err(|e| ElabError::new(e.0, *span))?,
                     val: val_t,
                 });
                 Ok((term, exp.clone()))
@@ -1725,17 +1812,19 @@ impl ElabState {
                 ty,
                 val,
                 body,
-                ..
+                span,
             } => {
                 let (val_t, val_ty) = if let Some(te) = ty {
                     let (tt, _) = self.elab_type(ctx, te)?;
-                    let tv = nbe::eval(&self.env, &ctx.vals, &tt);
+                    let tv = nbe::eval(&self.env, &ctx.vals, &tt)
+                        .map_err(|e| ElabError::new(e.0, *span))?;
                     let vt = self.check(ctx, val, &tv)?;
                     (vt, tv)
                 } else {
                     self.synth(ctx, val)?
                 };
-                let val_ty_t = nbe::quote(&self.env, ctx.lvl(), &val_ty);
+                let val_ty_t = nbe::quote(&self.env, ctx.lvl(), &val_ty)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 ctx.push(name.clone(), val_ty, BinderKind::Explicit);
                 let (body_t, body_ty) = self.elab_expr(ctx, body, expected)?;
                 ctx.pop();
@@ -1750,10 +1839,11 @@ impl ElabState {
                 ty,
                 proof,
                 body,
-                ..
+                span,
             } => {
                 let (ty_t, _) = self.elab_type(ctx, ty)?;
-                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t);
+                let ty_v = nbe::eval(&self.env, &ctx.vals, &ty_t)
+                    .map_err(|e| ElabError::new(e.0, *span))?;
                 let proof_t = self.check(ctx, proof, &ty_v)?;
                 ctx.push(name.clone(), ty_v, BinderKind::Explicit);
                 let (body_t, body_ty) = self.elab_expr(ctx, body, expected)?;
@@ -1803,11 +1893,15 @@ impl ElabState {
                 rhs,
             } = n.as_ref()
             {
-                if nbe::conv_typed(&self.env, ctx.lvl(), &ctx.types, ty, lhs, rhs) {
+                if nbe::conv_typed(&self.env, ctx.lvl(), &ctx.types, ty, lhs, rhs)
+                    .map_err(|e| ElabError::new(e.0, span))?
+                {
                     let term = Rc::new(Term::Refl {
                         ty_sort: ty_sort.clone(),
-                        ty: nbe::quote(&self.env, ctx.lvl(), ty),
-                        val: nbe::quote(&self.env, ctx.lvl(), lhs),
+                        ty: nbe::quote(&self.env, ctx.lvl(), ty)
+                            .map_err(|e| ElabError::new(e.0, span))?,
+                        val: nbe::quote(&self.env, ctx.lvl(), lhs)
+                            .map_err(|e| ElabError::new(e.0, span))?,
                     });
                     return Ok((term, expected.clone()));
                 }
@@ -1815,9 +1909,11 @@ impl ElabState {
         }
         // Case 3: expected reduced to `Pi` (function extensionality `f ~[A → B] f`)!
         if let Val::Pi { name, dom, cod, .. } = expected.as_ref() {
-            let dom_t = nbe::quote(&self.env, ctx.lvl(), dom);
+            let dom_t = nbe::quote(&self.env, ctx.lvl(), dom)
+                .map_err(|e| ElabError::new(e.0, span))?;
             let x = Val::var(ctx.lvl());
-            let cod_x = nbe::apply_closure(&self.env, cod, x);
+            let cod_x = nbe::apply_closure(&self.env, cod, x)
+                .map_err(|e| ElabError::new(e.0, span))?;
             ctx.push(name.clone(), dom.clone(), BinderKind::Explicit);
             let res = self.synth_refl_for_expected(ctx, &cod_x, span);
             ctx.pop();
@@ -1835,10 +1931,13 @@ impl ElabState {
         } = expected.as_ref()
         {
             if let Ok((p1, _)) = self.synth_refl_for_expected(ctx, fst, span) {
-                let v1 = nbe::eval(&self.env, &ctx.vals, &p1);
-                let snd_ty = nbe::apply_closure(&self.env, snd, v1);
+                let v1 = nbe::eval(&self.env, &ctx.vals, &p1)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let snd_ty = nbe::apply_closure(&self.env, snd, v1)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 if let Ok((p2, _)) = self.synth_refl_for_expected(ctx, &snd_ty, span) {
-                    let sig_t = nbe::quote(&self.env, ctx.lvl(), expected);
+                    let sig_t = nbe::quote(&self.env, ctx.lvl(), expected)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     return Ok((
                         Rc::new(Term::Pair {
                             fst: p1,
@@ -1861,9 +1960,13 @@ impl ElabState {
         } = expected.as_ref()
         {
             let x = Val::var(ctx.lvl());
-            let cod_x = nbe::apply_closure(&self.env, cod, x);
-            if nbe::conv_val(&self.env, ctx.lvl() + 1, &ctx.types, dom, &cod_x, false) {
-                let dom_t = nbe::quote(&self.env, ctx.lvl(), dom);
+            let cod_x = nbe::apply_closure(&self.env, cod, x)
+                .map_err(|e| ElabError::new(e.0, span))?;
+            if nbe::conv_val(&self.env, ctx.lvl() + 1, &ctx.types, dom, &cod_x, false)
+                .map_err(|e| ElabError::new(e.0, span))?
+            {
+                let dom_t = nbe::quote(&self.env, ctx.lvl(), dom)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 return Ok((Term::lam("h", dom_t, Term::var(0)), expected.clone()));
             }
         }
@@ -1871,7 +1974,7 @@ impl ElabState {
         Err(ElabError::new(
             format!(
                 "`refl` failed: goal `{}` is not definitionally reflexive",
-                nbe::quote(&self.env, ctx.lvl(), expected).pretty(&ctx.names)
+                fmt_val(&self.env, ctx.lvl(), &ctx.names, expected)
             ),
             span,
         ))
@@ -1912,12 +2015,15 @@ impl ElabState {
                     } => {
                         let dom_t = if let Some(ann) = ann_ty {
                             let (at, _) = this.elab_type(ctx, ann)?;
-                            let av = nbe::eval(&this.env, &ctx.vals, &at);
-                            if !nbe::conv_val(&this.env, ctx.lvl(), &ctx.types, &av, dom, false) {
+                            let av = nbe::eval(&this.env, &ctx.vals, &at)
+                                .map_err(|e| ElabError::new(e.0, span))?;
+                            if !nbe::conv_val(&this.env, ctx.lvl(), &ctx.types, &av, dom, false)
+                                .map_err(|e| ElabError::new(e.0, span))?
+                            {
                                 return Err(ElabError::new(
                                     format!(
                                         "lambda parameter `{name}` type mismatch:\n  expected: {}\n  annotated: {}",
-                                        nbe::quote(&this.env, ctx.lvl(), dom).pretty(&ctx.names),
+                                        fmt_val(&this.env, ctx.lvl(), &ctx.names, dom),
                                         at.pretty(&ctx.names)
                                     ),
                                     span,
@@ -1926,16 +2032,18 @@ impl ElabState {
                             at
                         } else {
                             nbe::quote(&this.env, ctx.lvl(), dom)
+                                .map_err(|e| ElabError::new(e.0, span))?
                         };
                         let x = Val::var(ctx.lvl());
-                        let next_exp = nbe::apply_closure(&this.env, cod, x);
+                        let next_exp = nbe::apply_closure(&this.env, cod, x)
+                            .map_err(|e| ElabError::new(e.0, span))?;
                         (dom_t, dom.clone(), dom_sort.clone(), Some(next_exp))
                     }
                     _ => {
                         return Err(ElabError::new(
                             format!(
                                 "lambda expects a function type, got `{}`",
-                                nbe::quote(&this.env, ctx.lvl(), exp).pretty(&ctx.names)
+                                fmt_val(&this.env, ctx.lvl(), &ctx.names, exp)
                             ),
                             span,
                         ))
@@ -1949,13 +2057,15 @@ impl ElabState {
                     )
                 })?;
                 let (dt, ds) = this.elab_type(ctx, ann)?;
-                let dv = nbe::eval(&this.env, &ctx.vals, &dt);
+                let dv = nbe::eval(&this.env, &ctx.vals, &dt)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 (dt, dv, ds, None)
             };
 
             ctx.push(name.clone(), dom_v.clone(), *kind);
             let (body_t, body_ty) = go(this, ctx, &flat[1..], body, next_expected.as_ref(), span)?;
-            let body_ty_t = nbe::quote(&this.env, ctx.lvl(), &body_ty);
+            let body_ty_t = nbe::quote(&this.env, ctx.lvl(), &body_ty)
+                .map_err(|e| ElabError::new(e.0, span))?;
             let mut kctx = ctx.to_kernel_ctx();
             let cod_sort = kernel::check_type(&this.env, &mut kctx, &body_ty_t)
                 .map_err(|e| ElabError::new(e.0, span))?;
@@ -2029,9 +2139,11 @@ impl ElabState {
                                             ));
                                         };
                                         let at = self.check(ctx, arg_expr, dom)?;
-                                        let av = nbe::eval(&self.env, &ctx.vals, &at);
+                                        let av = nbe::eval(&self.env, &ctx.vals, &at)
+                                            .map_err(|e| ElabError::new(e.0, *span))?;
                                         term = Term::app(term, at);
-                                        cur_ty = nbe::apply_closure(&self.env, cod, av);
+                                        cur_ty = nbe::apply_closure(&self.env, cod, av)
+                                            .map_err(|e| ElabError::new(e.0, *span))?;
                                     }
                                     return Ok((term, cur_ty));
                                 }
@@ -2091,15 +2203,17 @@ impl ElabState {
                         format!(
                             "cannot apply non-function `{}` of type `{}`",
                             acc_term.pretty(&ctx.names),
-                            nbe::quote(&self.env, ctx.lvl(), &acc_ty).pretty(&ctx.names)
+                            fmt_val(&self.env, ctx.lvl(), &ctx.names, &acc_ty)
                         ),
                         arg.span(),
                     ));
                 };
                 let arg_t = self.check(ctx, arg, dom)?;
-                let arg_v = nbe::eval(&self.env, &ctx.vals, &arg_t);
+                let arg_v = nbe::eval(&self.env, &ctx.vals, &arg_t)
+                    .map_err(|e| ElabError::new(e.0, arg.span()))?;
                 acc_term = Term::app(acc_term, arg_t);
-                acc_ty = nbe::apply_closure(&self.env, cod, arg_v);
+                acc_ty = nbe::apply_closure(&self.env, cod, arg_v)
+                    .map_err(|e| ElabError::new(e.0, arg.span()))?;
             }
             return Ok((acc_term, acc_ty));
         }
@@ -2168,11 +2282,17 @@ impl ElabState {
                     BinderKind::Implicit | BinderKind::Instance => {
                         let h_val = Val::var(hole_base + p_holes);
                         p_holes += 1;
-                        peek_ty = nbe::apply_closure(&self.env, cod, h_val);
+                        peek_ty = nbe::apply_closure(&self.env, cod, h_val)
+                            .map_err(|e| ElabError::new(e.0, span))?;
                     }
                     BinderKind::Explicit => {
                         p_exp_idx += 1;
-                        peek_ty = nbe::apply_closure(&self.env, cod, Val::var(hole_base + 5000 + p_exp_idx));
+                        peek_ty = nbe::apply_closure(
+                            &self.env,
+                            cod,
+                            Val::var(hole_base + 5000 + p_exp_idx),
+                        )
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     }
                 }
             }
@@ -2199,7 +2319,8 @@ impl ElabState {
             match kind {
                 BinderKind::Implicit | BinderKind::Instance => {
                     let h_id = hole_types.len();
-                    let resolved_dom = subst_holes(&self.env, dom, hole_base, &hole_sols);
+                    let resolved_dom = subst_holes(&self.env, dom, hole_base, &hole_sols)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     hole_types.push(resolved_dom);
                     if h_id >= hole_sols.len() {
                         hole_sols.push(None);
@@ -2207,19 +2328,23 @@ impl ElabState {
                     hole_is_instance.push(kind == BinderKind::Instance);
                     let h_val = Val::var(hole_base + h_id);
                     slots.push(ArgSlot::Hole(h_id));
-                    cur_ty = nbe::apply_closure(&self.env, cod, h_val);
+                    cur_ty = nbe::apply_closure(&self.env, cod, h_val)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                 }
                 BinderKind::Explicit => {
                     let arg_expr = explicit_args[exp_idx];
                     exp_idx += 1;
-                    let resolved_dom = subst_holes(&self.env, dom, hole_base, &hole_sols);
+                    let resolved_dom = subst_holes(&self.env, dom, hole_base, &hole_sols)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     if contains_hole(&resolved_dom, hole_base) {
                         match self.synth(ctx, arg_expr) {
                             Ok((at, aty)) => {
                                 unify_holes(&self.env, &resolved_dom, &aty, hole_base, &mut hole_sols);
-                                let av = nbe::eval(&self.env, &ctx.vals, &at);
+                                let av = nbe::eval(&self.env, &ctx.vals, &at)
+                                    .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                                 slots.push(ArgSlot::Explicit(at, av.clone()));
-                                cur_ty = nbe::apply_closure(&self.env, cod, av);
+                                cur_ty = nbe::apply_closure(&self.env, cod, av)
+                                    .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                             }
                             Err(_) => {
                                 // Defer arguments that require an expected type (e.g. `Monoid.empty`, `⟦a⟧`, `fun x => ...`)
@@ -2229,14 +2354,17 @@ impl ElabState {
                                     &self.env,
                                     cod,
                                     Val::var(hole_base + 5000 + exp_idx),
-                                );
+                                )
+                                .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                             }
                         }
                     } else {
                         let at = self.check(ctx, arg_expr, &resolved_dom)?;
-                        let av = nbe::eval(&self.env, &ctx.vals, &at);
+                        let av = nbe::eval(&self.env, &ctx.vals, &at)
+                            .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                         slots.push(ArgSlot::Explicit(at, av.clone()));
-                        cur_ty = nbe::apply_closure(&self.env, cod, av);
+                        cur_ty = nbe::apply_closure(&self.env, cod, av)
+                            .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                     }
                 }
             }
@@ -2244,14 +2372,16 @@ impl ElabState {
 
         // Unify return type against `expected` if available!
         if let Some(exp) = expected {
-            let resolved_ret = subst_holes(&self.env, &cur_ty, hole_base, &hole_sols);
+            let resolved_ret = subst_holes(&self.env, &cur_ty, hole_base, &hole_sols)
+                .map_err(|e| ElabError::new(e.0, span))?;
             unify_holes(&self.env, &resolved_ret, exp, hole_base, &mut hole_sols);
         }
 
         // Resolve `[Instance]` holes via typeclass search!
         for h_id in 0..hole_types.len() {
             if hole_is_instance[h_id] && hole_sols[h_id].is_none() {
-                let target = subst_holes(&self.env, &hole_types[h_id], hole_base, &hole_sols);
+                let target = subst_holes(&self.env, &hole_types[h_id], hole_base, &hole_sols)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 if contains_hole(&target, hole_base) {
                     return Err(ElabError::new(
                         "cannot synthesize typeclass instance with unresolved implicit arguments",
@@ -2259,13 +2389,14 @@ impl ElabState {
                     ));
                 }
                 if let Some(inst_term) = self.resolve_instance(ctx, &target) {
-                    let inst_val = nbe::eval(&self.env, &ctx.vals, &inst_term);
+                    let inst_val = nbe::eval(&self.env, &ctx.vals, &inst_term)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     hole_sols[h_id] = Some(inst_val);
                 } else {
                     return Err(ElabError::new(
                         format!(
                             "failed to synthesize typeclass instance for `{}`",
-                            nbe::quote(&self.env, ctx.lvl(), &target).pretty(&ctx.names)
+                            fmt_val(&self.env, ctx.lvl(), &ctx.names, &target)
                         ),
                         span,
                     ));
@@ -2286,7 +2417,7 @@ impl ElabState {
                         let ty_desc = if contains_hole(&hole_types[h_id], hole_base) {
                             "<unresolved type>".to_string()
                         } else {
-                            nbe::quote(&self.env, ctx.lvl(), &hole_types[h_id]).pretty(&ctx.names)
+                            fmt_val(&self.env, ctx.lvl(), &ctx.names, &hole_types[h_id])
                         };
                         ElabError::new(
                             format!(
@@ -2296,14 +2427,16 @@ impl ElabState {
                             span,
                         )
                     })?;
-                    let sol_resolved = subst_holes(&self.env, &sol, hole_base, &hole_sols);
+                    let sol_resolved = subst_holes(&self.env, &sol, hole_base, &hole_sols)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     if contains_hole(&sol_resolved, hole_base) {
                         return Err(ElabError::new(
                             format!("implicit argument #{} still contains unresolved holes", h_id + 1),
                             span,
                         ));
                     }
-                    let t = nbe::quote(&self.env, ctx.lvl(), &sol_resolved);
+                    let t = nbe::quote(&self.env, ctx.lvl(), &sol_resolved)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     (t, sol_resolved)
                 }
                 ArgSlot::Explicit(at, av) => {
@@ -2315,12 +2448,14 @@ impl ElabState {
                 }
                 ArgSlot::Deferred(arg_expr) => {
                     let at = self.check(ctx, arg_expr, dom)?;
-                    let av = nbe::eval(&self.env, &ctx.vals, &at);
+                    let av = nbe::eval(&self.env, &ctx.vals, &at)
+                        .map_err(|e| ElabError::new(e.0, arg_expr.span()))?;
                     (at, av)
                 }
             };
             final_term = Term::app(final_term, arg_t);
-            final_ty = nbe::apply_closure(&self.env, cod, arg_v);
+            final_ty = nbe::apply_closure(&self.env, cod, arg_v)
+                .map_err(|e| ElabError::new(e.0, span))?;
         }
 
         Ok((final_term, final_ty))
@@ -2371,7 +2506,8 @@ impl ElabState {
             .zip(actual_levels.iter().cloned())
             .collect();
         let inst_ty = ty.subst_levels(&lmap);
-        let ty_val = nbe::eval(&self.env, &[], &inst_ty);
+        let ty_val = nbe::eval(&self.env, &[], &inst_ty)
+            .map_err(|e| ElabError::new(e.0, span))?;
         Ok((Term::cnst(name, actual_levels), ty_val))
     }
 
@@ -2379,7 +2515,7 @@ impl ElabState {
     pub fn resolve_instance(&self, ctx: &ElabCtx, target: &Val) -> Option<Rc<Term>> {
         // 1. Search local context
         for (lvl, ty) in ctx.types.iter().enumerate().rev() {
-            if nbe::conv_val(&self.env, ctx.lvl(), &ctx.types, ty, target, false) {
+            if nbe::conv_val(&self.env, ctx.lvl(), &ctx.types, ty, target, false).unwrap_or(false) {
                 let ix = ctx.lvl() - 1 - lvl;
                 return Some(Term::var(ix));
             }
@@ -2400,9 +2536,12 @@ impl ElabState {
                 .cloned()
                 .zip(ls.iter().cloned())
                 .collect();
-            let inst_ty = nbe::eval(&self.env, &[], &entry.ty.subst_levels(&lmap));
-            if nbe::conv_val(&self.env, ctx.lvl(), &ctx.types, &inst_ty, target, false) {
-                return Some(Term::cnst(entry.name.clone(), ls));
+            if let Ok(inst_ty) = nbe::eval(&self.env, &[], &entry.ty.subst_levels(&lmap)) {
+                if nbe::conv_val(&self.env, ctx.lvl(), &ctx.types, &inst_ty, target, false)
+                    .unwrap_or(false)
+                {
+                    return Some(Term::cnst(entry.name.clone(), ls));
+                }
             }
         }
         None
@@ -2427,7 +2566,7 @@ impl ElabState {
             params: vec![elem_ty.clone()],
         };
         if let Some(inst) = self.resolve_instance(ctx, &target_class) {
-            let elem_t = nbe::quote(&self.env, ctx.lvl(), elem_ty);
+            let elem_t = nbe::quote(&self.env, ctx.lvl(), elem_ty)?;
             let app = Term::apps(Term::cnst(proj, vec![]), [elem_t, inst, lhs, rhs]);
             return Ok(Some((app, elem_ty.clone())));
         }
@@ -2461,7 +2600,8 @@ impl ElabState {
             return Err(ElabError::new("`lift` domain must be a Quotient type", span));
         };
 
-        let ret1 = nbe::apply_closure(&self.env, cod1, Val::var(ctx.lvl()));
+        let ret1 = nbe::apply_closure(&self.env, cod1, Val::var(ctx.lvl()))
+            .map_err(|e| ElabError::new(e.0, span))?;
         // Check if 2-argument curried lift `Q₁ → Q₂ → B`!
         if let Val::Pi {
             dom: q2_val,
@@ -2476,14 +2616,22 @@ impl ElabState {
                 equiv: eq2_val,
             } = q2_val.as_ref()
             {
-                let b_val = nbe::apply_closure(&self.env, cod2, Val::var(ctx.lvl() + 1));
-                let a1_t = nbe::quote(&self.env, ctx.lvl(), a1_val);
-                let r1_t = nbe::quote(&self.env, ctx.lvl(), r1_val);
-                let eq1_t = nbe::quote(&self.env, ctx.lvl(), eq1_val);
-                let a2_t = nbe::quote(&self.env, ctx.lvl(), a2_val);
-                let r2_t = nbe::quote(&self.env, ctx.lvl(), r2_val);
-                let eq2_t = nbe::quote(&self.env, ctx.lvl(), eq2_val);
-                let b_t = nbe::quote(&self.env, ctx.lvl(), &b_val);
+                let b_val = nbe::apply_closure(&self.env, cod2, Val::var(ctx.lvl() + 1))
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let a1_t = nbe::quote(&self.env, ctx.lvl(), a1_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let r1_t = nbe::quote(&self.env, ctx.lvl(), r1_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let eq1_t = nbe::quote(&self.env, ctx.lvl(), eq1_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let a2_t = nbe::quote(&self.env, ctx.lvl(), a2_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let r2_t = nbe::quote(&self.env, ctx.lvl(), r2_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let eq2_t = nbe::quote(&self.env, ctx.lvl(), eq2_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let b_t = nbe::quote(&self.env, ctx.lvl(), &b_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 let mut kctx = ctx.to_kernel_ctx();
                 let b_sort = kernel::check_type(&self.env, &mut kctx, &b_t)
                     .map_err(|e| ElabError::new(e.0, span))?;
@@ -2556,7 +2704,8 @@ impl ElabState {
                         ),
                     ),
                 );
-                let resp_ty_v = nbe::eval(&self.env, &ctx.vals, &resp_ty_t);
+                let resp_ty_v = nbe::eval(&self.env, &ctx.vals, &resp_ty_t)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 let resp_raw = self.check(ctx, resp, &resp_ty_v)?;
                 let resp_t = if ctx.lvl() == 0 {
                     self.instance_counter += 1;
@@ -2578,8 +2727,10 @@ impl ElabState {
 
                 // Build nested QuotRec:
                 // `λ (x : Q₁), QuotRec (λ _, Q₂ → B) (on_mk_1) (resp_1) x`
-                let q1_t = nbe::quote(&self.env, ctx.lvl(), q1_val);
-                let q2_t = nbe::quote(&self.env, ctx.lvl(), q2_val);
+                let q1_t = nbe::quote(&self.env, ctx.lvl(), q1_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
+                let q2_t = nbe::quote(&self.env, ctx.lvl(), q2_val)
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 let q2_to_b = Term::pi("_", su2.clone(), b_sort.clone(), q2_t.clone(), b_t.shift(1, 0));
                 let q2_to_b_sort = Sort::pi_sort(&su2, &b_sort);
 
@@ -2723,11 +2874,16 @@ impl ElabState {
 
         // 1-argument lift `Q₁ → B`
         let b_val = ret1;
-        let a1_t = nbe::quote(&self.env, ctx.lvl(), a1_val);
-        let r1_t = nbe::quote(&self.env, ctx.lvl(), r1_val);
-        let eq1_t = nbe::quote(&self.env, ctx.lvl(), eq1_val);
-        let q1_t = nbe::quote(&self.env, ctx.lvl(), q1_val);
-        let b_t = nbe::quote(&self.env, ctx.lvl(), &b_val);
+        let a1_t = nbe::quote(&self.env, ctx.lvl(), a1_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
+        let r1_t = nbe::quote(&self.env, ctx.lvl(), r1_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
+        let eq1_t = nbe::quote(&self.env, ctx.lvl(), eq1_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
+        let q1_t = nbe::quote(&self.env, ctx.lvl(), q1_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
+        let b_t = nbe::quote(&self.env, ctx.lvl(), &b_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let mut kctx = ctx.to_kernel_ctx();
         let b_sort = kernel::check_type(&self.env, &mut kctx, &b_t)
             .map_err(|e| ElabError::new(e.0, span))?;
@@ -2743,7 +2899,8 @@ impl ElabState {
         let motive = Term::lam("_", q1_t.clone(), b_t.shift(1, 0));
         let resp_ty_t =
             kernel::build_quot_resp_type(lvl1, &a1_t, &r1_t, &eq1_t, &b_sort, &motive, &f_t);
-        let resp_ty_v = nbe::eval(&self.env, &ctx.vals, &resp_ty_t);
+        let resp_ty_v = nbe::eval(&self.env, &ctx.vals, &resp_ty_t)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let resp_raw = self.check(ctx, resp, &resp_ty_v)?;
         let resp_t = if ctx.lvl() == 0 {
             self.instance_counter += 1;
@@ -2804,11 +2961,15 @@ impl ElabState {
                         SPattern::Var(s) => s.clone(),
                         _ => "_".to_string(),
                     };
-                    let fst_t = nbe::quote(&self.env, ctx.lvl(), fst);
+                    let fst_t = nbe::quote(&self.env, ctx.lvl(), fst)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     let p1 = Rc::new(Term::Fst(scrut_t.clone()));
-                    let p1_v = nbe::eval(&self.env, &ctx.vals, &p1);
-                    let b_ty = nbe::apply_closure(&self.env, snd, p1_v);
-                    let snd_t = nbe::quote(&self.env, ctx.lvl(), &b_ty);
+                    let p1_v = nbe::eval(&self.env, &ctx.vals, &p1)
+                        .map_err(|e| ElabError::new(e.0, span))?;
+                    let b_ty = nbe::apply_closure(&self.env, snd, p1_v)
+                        .map_err(|e| ElabError::new(e.0, span))?;
+                    let snd_t = nbe::quote(&self.env, ctx.lvl(), &b_ty)
+                        .map_err(|e| ElabError::new(e.0, span))?;
                     ctx.push(na.clone(), fst.clone(), BinderKind::Explicit);
                     ctx.push(nb.clone(), b_ty, BinderKind::Explicit);
                     let (body_t, res_ty) = self.elab_expr(ctx, &arms[0].body, expected)?;
@@ -2831,7 +2992,7 @@ impl ElabState {
             return Err(ElabError::new(
                 format!(
                     "`match` expects an inductive or pair type, got `{}`",
-                    nbe::quote(&self.env, ctx.lvl(), &scrut_ty).pretty(&ctx.names)
+                    fmt_val(&self.env, ctx.lvl(), &ctx.names, &scrut_ty)
                 ),
                 span,
             ));
@@ -2859,7 +3020,8 @@ impl ElabState {
             let pvars = extract_pattern_vars(&arm0.pat, ctor0.fields.len());
             let mut fenv = params.clone();
             for (fi, f) in ctor0.fields.iter().enumerate() {
-                let ft = nbe::eval(&self.env, &fenv, &f.ty.subst_levels(&lmap));
+                let ft = nbe::eval(&self.env, &fenv, &f.ty.subst_levels(&lmap))
+                    .map_err(|e| ElabError::new(e.0, span))?;
                 let vn = pvars.get(fi).cloned().unwrap_or_else(|| f.name.clone());
                 fenv.push(Val::var(ctx.lvl()));
                 ctx.push(vn, ft, BinderKind::Explicit);
@@ -2871,17 +3033,20 @@ impl ElabState {
             ty0
         };
 
-        let ret_ty_t = nbe::quote(&self.env, ctx.lvl(), &ret_ty_val);
+        let ret_ty_t = nbe::quote(&self.env, ctx.lvl(), &ret_ty_val)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let mut kctx = ctx.to_kernel_ctx();
         let motive_sort = kernel::check_type(&self.env, &mut kctx, &ret_ty_t)
             .map_err(|e| ElabError::new(e.0, span))?;
-        let scrut_ty_t = nbe::quote(&self.env, ctx.lvl(), &scrut_ty);
+        let scrut_ty_t = nbe::quote(&self.env, ctx.lvl(), &scrut_ty)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let motive = Term::lam("_", scrut_ty_t, ret_ty_t.shift(1, 0));
 
         let param_terms: Vec<Rc<Term>> = params
             .iter()
             .map(|p| nbe::quote(&self.env, ctx.lvl(), p))
-            .collect();
+            .collect::<Result<_, _>>()
+            .map_err(|e| ElabError::new(e.0, span))?;
 
         let mut branches = Vec::with_capacity(ind.ctors.len());
         for (ci, ctor) in ind.ctors.iter().enumerate() {
@@ -2899,7 +3064,8 @@ impl ElabState {
                 &motive,
                 ci,
             );
-            let mut cur_bty = nbe::eval(&self.env, &ctx.vals, &branch_ty_t);
+            let mut cur_bty = nbe::eval(&self.env, &ctx.vals, &branch_ty_t)
+                .map_err(|e| ElabError::new(e.0, arm.span))?;
             let saved = ctx.lvl();
             let mut bbinders = Vec::new();
             let pvars = extract_pattern_vars(&arm.pat, ctor.fields.len());
@@ -2909,20 +3075,24 @@ impl ElabState {
                 let Val::Pi { dom, cod, .. } = cur_bty.as_ref() else {
                     return Err(ElabError::new("internal branch type error", arm.span));
                 };
-                let dt = nbe::quote(&self.env, ctx.lvl(), dom);
+                let dt = nbe::quote(&self.env, ctx.lvl(), dom)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
                 let vv = Val::var(ctx.lvl());
                 ctx.push(vn.clone(), dom.clone(), BinderKind::Explicit);
                 bbinders.push((vn, dt));
-                cur_bty = nbe::apply_closure(&self.env, cod, vv);
+                cur_bty = nbe::apply_closure(&self.env, cod, vv)
+                    .map_err(|e| ElabError::new(e.0, arm.span))?;
                 if field.rec_shape.is_rec() {
                     let Val::Pi { dom: idom, cod: icod, .. } = cur_bty.as_ref() else {
                         return Err(ElabError::new("internal IH branch error", arm.span));
                     };
-                    let idt = nbe::quote(&self.env, ctx.lvl(), idom);
+                    let idt = nbe::quote(&self.env, ctx.lvl(), idom)
+                        .map_err(|e| ElabError::new(e.0, arm.span))?;
                     let iv = Val::var(ctx.lvl());
                     ctx.push("_ih".to_string(), idom.clone(), BinderKind::Explicit);
                     bbinders.push(("_ih".to_string(), idt));
-                    cur_bty = nbe::apply_closure(&self.env, icod, iv);
+                    cur_bty = nbe::apply_closure(&self.env, icod, iv)
+                        .map_err(|e| ElabError::new(e.0, arm.span))?;
                 }
             }
             let body_t = self.check(ctx, &arm.body, &cur_bty)?;
@@ -2957,26 +3127,30 @@ impl ElabState {
         span: Span,
     ) -> Result<(Rc<Term>, Rc<Val>), ElabError> {
         let (start_t, elem_ty) = self.synth(ctx, start)?;
-        let elem_ty_t = nbe::quote(&self.env, ctx.lvl(), &elem_ty);
+        let elem_ty_t = nbe::quote(&self.env, ctx.lvl(), &elem_ty)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let mut kctx = ctx.to_kernel_ctx();
         let elem_sort = kernel::check_type(&self.env, &mut kctx, &elem_ty_t)
             .map_err(|e| ElabError::new(e.0, span))?;
 
         let mut cur_lhs = start_t.clone();
-        let mut cur_lhs_v = nbe::eval(&self.env, &ctx.vals, &cur_lhs);
+        let mut cur_lhs_v = nbe::eval(&self.env, &ctx.vals, &cur_lhs)
+            .map_err(|e| ElabError::new(e.0, span))?;
         let start_v = cur_lhs_v.clone();
         let mut acc_proof: Option<Rc<Term>> = None;
 
         for step in steps {
             let rhs_t = self.check(ctx, &step.rhs, &elem_ty)?;
-            let rhs_v = nbe::eval(&self.env, &ctx.vals, &rhs_t);
+            let rhs_v = nbe::eval(&self.env, &ctx.vals, &rhs_t)
+                .map_err(|e| ElabError::new(e.0, span))?;
             let step_eq_v = nbe::eval_obs_eq(
                 &self.env,
                 &elem_sort,
                 elem_ty.clone(),
                 cur_lhs_v.clone(),
                 rhs_v.clone(),
-            );
+            )
+            .map_err(|e| ElabError::new(e.0, span))?;
             let step_proof = self.check(ctx, &step.proof, &step_eq_v)?;
 
             acc_proof = Some(match acc_proof {
@@ -3008,8 +3182,9 @@ impl ElabState {
             cur_lhs_v = rhs_v;
         }
 
-        let final_proof = acc_proof.unwrap();
-        let final_ty = nbe::eval_obs_eq(&self.env, &elem_sort, elem_ty, start_v, cur_lhs_v);
+        let final_proof = acc_proof.ok_or_else(|| ElabError::new("empty `calc` block", span))?;
+        let final_ty = nbe::eval_obs_eq(&self.env, &elem_sort, elem_ty, start_v, cur_lhs_v)
+            .map_err(|e| ElabError::new(e.0, span))?;
         Ok((final_proof, final_ty))
     }
 }
@@ -3175,7 +3350,7 @@ fn extract_eq_endpoints(
     Err(ElabError::new(
         format!(
             "expected an equality proof `a ~ b`, got `{}`",
-            nbe::quote(genv, ctx.lvl(), ty).pretty(&ctx.names)
+            fmt_val(genv, ctx.lvl(), &ctx.names, ty)
         ),
         span,
     ))
@@ -3229,7 +3404,7 @@ fn subst_holes(
     val: &Rc<Val>,
     hole_base: usize,
     sols: &[Option<Rc<Val>>],
-) -> Rc<Val> {
+) -> Result<Rc<Val>, crate::kernel::KernelError> {
     match val.as_ref() {
         Val::Neutral(n) => match n.as_ref() {
             nbe::Neutral::Var(l) if *l >= hole_base => {
@@ -3237,12 +3412,12 @@ fn subst_holes(
                 if let Some(Some(s)) = sols.get(idx) {
                     subst_holes(genv, s, hole_base, sols)
                 } else {
-                    val.clone()
+                    Ok(val.clone())
                 }
             }
             nbe::Neutral::App(f, a) => {
-                let f_v = subst_holes(genv, &Val::Neutral(f.clone()).into(), hole_base, sols);
-                let a_v = subst_holes(genv, a, hole_base, sols);
+                let f_v = subst_holes(genv, &Val::Neutral(f.clone()).into(), hole_base, sols)?;
+                let a_v = subst_holes(genv, a, hole_base, sols)?;
                 nbe::apply(genv, f_v, a_v)
             }
             nbe::Neutral::ObsEq {
@@ -3251,71 +3426,78 @@ fn subst_holes(
                 lhs,
                 rhs,
             } => {
-                let ty_v = subst_holes(genv, ty, hole_base, sols);
-                let lhs_v = subst_holes(genv, lhs, hole_base, sols);
-                let rhs_v = subst_holes(genv, rhs, hole_base, sols);
+                let ty_v = subst_holes(genv, ty, hole_base, sols)?;
+                let lhs_v = subst_holes(genv, lhs, hole_base, sols)?;
+                let rhs_v = subst_holes(genv, rhs, hole_base, sols)?;
                 nbe::eval_obs_eq(genv, ty_sort, ty_v, lhs_v, rhs_v)
             }
-            _ => val.clone(),
+            _ => Ok(val.clone()),
         },
         Val::Ind {
             name,
             levels,
             params,
-        } => Rc::new(Val::Ind {
-            name: name.clone(),
-            levels: levels.clone(),
-            params: params
-                .iter()
-                .map(|p| subst_holes(genv, p, hole_base, sols))
-                .collect(),
-        }),
+        } => {
+            let mut new_params = Vec::with_capacity(params.len());
+            for p in params {
+                new_params.push(subst_holes(genv, p, hole_base, sols)?);
+            }
+            Ok(Rc::new(Val::Ind {
+                name: name.clone(),
+                levels: levels.clone(),
+                params: new_params,
+            }))
+        }
         Val::Ctor {
             ind_name,
             ctor_idx,
             levels,
             params,
             fields,
-        } => Rc::new(Val::Ctor {
-            ind_name: ind_name.clone(),
-            ctor_idx: *ctor_idx,
-            levels: levels.clone(),
-            params: params
-                .iter()
-                .map(|p| subst_holes(genv, p, hole_base, sols))
-                .collect(),
-            fields: fields
-                .iter()
-                .map(|f| subst_holes(genv, f, hole_base, sols))
-                .collect(),
-        }),
+        } => {
+            let mut new_params = Vec::with_capacity(params.len());
+            for p in params {
+                new_params.push(subst_holes(genv, p, hole_base, sols)?);
+            }
+            let mut new_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                new_fields.push(subst_holes(genv, f, hole_base, sols)?);
+            }
+            Ok(Rc::new(Val::Ctor {
+                ind_name: ind_name.clone(),
+                ctor_idx: *ctor_idx,
+                levels: levels.clone(),
+                params: new_params,
+                fields: new_fields,
+            }))
+        }
         Val::Pi {
             name,
             dom_sort,
             cod_sort,
             dom,
             cod,
-        } => Rc::new(Val::Pi {
+        } => Ok(Rc::new(Val::Pi {
             name: name.clone(),
             dom_sort: dom_sort.clone(),
             cod_sort: cod_sort.clone(),
-            dom: subst_holes(genv, dom, hole_base, sols),
-            cod: subst_closure_holes(genv, cod, hole_base, sols),
-        }),
+            dom: subst_holes(genv, dom, hole_base, sols)?,
+            cod: subst_closure_holes(genv, cod, hole_base, sols)?,
+        })),
         Val::Sigma {
             name,
             fst_sort,
             snd_sort,
             fst,
             snd,
-        } => Rc::new(Val::Sigma {
+        } => Ok(Rc::new(Val::Sigma {
             name: name.clone(),
             fst_sort: fst_sort.clone(),
             snd_sort: snd_sort.clone(),
-            fst: subst_holes(genv, fst, hole_base, sols),
-            snd: subst_closure_holes(genv, snd, hole_base, sols),
-        }),
-        _ => val.clone(),
+            fst: subst_holes(genv, fst, hole_base, sols)?,
+            snd: subst_closure_holes(genv, snd, hole_base, sols)?,
+        })),
+        _ => Ok(val.clone()),
     }
 }
 
@@ -3324,16 +3506,17 @@ fn subst_closure_holes(
     cl: &Closure,
     hole_base: usize,
     sols: &[Option<Rc<Val>>],
-) -> Closure {
+) -> Result<Closure, crate::kernel::KernelError> {
     match cl {
-        Closure::Term(env, body) => Closure::Term(
-            env.iter()
-                .map(|v| subst_holes(genv, v, hole_base, sols))
-                .collect(),
-            body.clone(),
-        ),
-        Closure::Const(v) => Closure::Const(subst_holes(genv, v, hole_base, sols)),
-        other => other.clone(),
+        Closure::Term(env, body) => {
+            let mut new_env = Vec::with_capacity(env.len());
+            for v in env {
+                new_env.push(subst_holes(genv, v, hole_base, sols)?);
+            }
+            Ok(Closure::Term(new_env, body.clone()))
+        }
+        Closure::Const(v) => Ok(Closure::Const(subst_holes(genv, v, hole_base, sols)?)),
+        other => Ok(other.clone()),
     }
 }
 
@@ -3384,9 +3567,11 @@ fn unify_holes(
                         // Guard against OTT-reduced constructor equalities (`S a ~ S b` -> `a ~ b`):
                         // if one side is concrete (no holes) and disagrees with `actual`, don't misbind the other side!
                         let lhs_concrete_mismatch = !contains_hole(lhs, hole_base)
-                            && !nbe::conv_val(genv, hole_base, &[], lhs, alhs, false);
+                            && !nbe::conv_val(genv, hole_base, &[], lhs, alhs, false)
+                                .unwrap_or(false);
                         let rhs_concrete_mismatch = !contains_hole(rhs, hole_base)
-                            && !nbe::conv_val(genv, hole_base, &[], rhs, arhs, false);
+                            && !nbe::conv_val(genv, hole_base, &[], rhs, arhs, false)
+                                .unwrap_or(false);
                         if !lhs_concrete_mismatch && !rhs_concrete_mismatch {
                             unify_holes(genv, lhs, alhs, hole_base, sols);
                             unify_holes(genv, rhs, arhs, hole_base, sols);
@@ -3448,17 +3633,23 @@ fn unify_holes(
             {
                 unify_holes(genv, d1, d2, hole_base, sols);
                 let probe = Val::var(hole_base + sols.len() + 100);
-                let b1 = nbe::apply_closure(genv, c1, probe.clone());
-                let b2 = nbe::apply_closure(genv, c2, probe);
-                unify_holes(genv, &b1, &b2, hole_base, sols);
+                if let (Ok(b1), Ok(b2)) = (
+                    nbe::apply_closure(genv, c1, probe.clone()),
+                    nbe::apply_closure(genv, c2, probe),
+                ) {
+                    unify_holes(genv, &b1, &b2, hole_base, sols);
+                }
             }
         }
         Val::Lam { body: b1, .. } => {
             if let Val::Lam { body: b2, .. } = actual.as_ref() {
                 let probe = Val::var(hole_base + sols.len() + 100);
-                let v1 = nbe::apply_closure(genv, b1, probe.clone());
-                let v2 = nbe::apply_closure(genv, b2, probe);
-                unify_holes(genv, &v1, &v2, hole_base, sols);
+                if let (Ok(v1), Ok(v2)) = (
+                    nbe::apply_closure(genv, b1, probe.clone()),
+                    nbe::apply_closure(genv, b2, probe),
+                ) {
+                    unify_holes(genv, &v1, &v2, hole_base, sols);
+                }
             }
         }
         Val::Sigma {
@@ -3470,9 +3661,12 @@ fn unify_holes(
             {
                 unify_holes(genv, f1, f2, hole_base, sols);
                 let probe = Val::var(hole_base + sols.len() + 100);
-                let b1 = nbe::apply_closure(genv, s1, probe.clone());
-                let b2 = nbe::apply_closure(genv, s2, probe);
-                unify_holes(genv, &b1, &b2, hole_base, sols);
+                if let (Ok(b1), Ok(b2)) = (
+                    nbe::apply_closure(genv, s1, probe.clone()),
+                    nbe::apply_closure(genv, s2, probe),
+                ) {
+                    unify_holes(genv, &b1, &b2, hole_base, sols);
+                }
             }
         }
         _ => {}

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
@@ -1398,9 +1398,10 @@ pub enum DeclEntry {
 }
 
 /// The verified global environment (owned by the kernel; external code has read-only access).
+/// Backed by `BTreeMap` for 100% deterministic iteration and easy formal modeling.
 #[derive(Clone, Debug, Default)]
 pub struct Environment {
-    decls: HashMap<String, DeclEntry>,
+    decls: BTreeMap<String, DeclEntry>,
     order: Vec<String>,
 }
 
