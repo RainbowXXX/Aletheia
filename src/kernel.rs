@@ -1092,6 +1092,25 @@ pub fn add_axiom(
     ty: Rc<Term>,
     noncomputable: bool,
 ) -> Result<(), KernelError> {
+    add_axiom_with_fuel(
+        genv,
+        name,
+        univ_params,
+        ty,
+        noncomputable,
+        nbe::DEFAULT_FUEL,
+    )
+}
+
+/// Verify and register an `axiom` with an explicit fuel limit.
+pub fn add_axiom_with_fuel(
+    genv: &mut Environment,
+    name: String,
+    univ_params: Vec<String>,
+    ty: Rc<Term>,
+    noncomputable: bool,
+    fuel_limit: usize,
+) -> Result<(), KernelError> {
     if genv.get(&name).is_some() {
         return Err(KernelError(format!(
             "cannot redefine existing declaration `{name}`"
@@ -1100,7 +1119,7 @@ pub fn add_axiom(
     let allowed_univs = check_unique_univ_params(&name, &univ_params)?;
     check_term_univ_scope(&name, &allowed_univs, &ty)?;
 
-    let mut ctx = LocalCtx::new();
+    let mut ctx = LocalCtx::with_fuel(fuel_limit);
     let ty_sort = check_type(genv, &mut ctx, &ty)?;
     genv.insert_verified(
         name,
@@ -1117,6 +1136,15 @@ pub fn add_axiom(
 /// Verify strict positivity, universe scoping, and atomically register an `inductive` type + its constructors.
 /// Uses an isolated working copy during validation so any failure leaves `genv` 100% unchanged!
 pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), KernelError> {
+    add_inductive_with_fuel(genv, ind, nbe::DEFAULT_FUEL)
+}
+
+/// Verify and atomically register an `inductive` type with an explicit fuel limit.
+pub fn add_inductive_with_fuel(
+    genv: &mut Environment,
+    ind: InductiveDecl,
+    fuel_limit: usize,
+) -> Result<(), KernelError> {
     if genv.get(&ind.name).is_some() {
         return Err(KernelError(format!(
             "cannot redefine existing declaration `{}`",
@@ -1141,7 +1169,7 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
     }
 
     // 1. Check parameter telescope in current verified `genv`
-    let mut ctx = LocalCtx::new();
+    let mut ctx = LocalCtx::with_fuel(fuel_limit);
     for p in &ind.params {
         check_term_univ_scope(&ind.name, &allowed_univs, &p.ty)?;
         check_sort_univ_scope(&ind.name, &allowed_univs, &p.sort)?;

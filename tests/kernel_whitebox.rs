@@ -727,4 +727,98 @@ fn whitebox_fuel_exhaustion_returns_err() {
     // With normal budget, it succeeds cleanly!
     kernel::add_def(&mut env, "ten".to_string(), vec![], nat, ten, false, false)
         .expect("add_def with default fuel should succeed");
+
+    // 12c. `add_axiom_with_fuel` and `add_inductive_with_fuel` symmetry
+    let ax_ty = Term::pi(
+        "x",
+        Sort::type0(),
+        Sort::type0(),
+        Term::cnst("Nat", vec![]),
+        Term::cnst("Nat", vec![]),
+    );
+    let err_ax = kernel::add_axiom_with_fuel(&mut env, "tiny_ax".to_string(), vec![], ax_ty.clone(), false, 0)
+        .expect_err("add_axiom_with_fuel with fuel=0 must fail cleanly");
+    assert!(err_ax.0.contains("fuel exhausted"), "unexpected error: {}", err_ax.0);
+    assert!(env.get("tiny_ax").is_none());
+
+    let unit_ind = InductiveDecl {
+        name: "TinyUnit".to_string(),
+        univ_params: vec![],
+        params: vec![ParamDecl {
+            name: "n".to_string(),
+            ty: Term::cnst("Nat", vec![]),
+            sort: Sort::type0(),
+        }],
+        sort: Sort::type0(),
+        ctors: vec![CtorDecl {
+            name: "TinyUnit.mk".to_string(),
+            fields: vec![],
+        }],
+    };
+    let err_ind = kernel::add_inductive_with_fuel(&mut env, unit_ind.clone(), 0)
+        .expect_err("add_inductive_with_fuel with fuel=0 must fail cleanly");
+    assert!(err_ind.0.contains("fuel exhausted"), "unexpected error: {}", err_ind.0);
+    assert!(env.get("TinyUnit").is_none());
+    kernel::add_inductive_with_fuel(&mut env, unit_ind, nbe::DEFAULT_FUEL)
+        .expect("add_inductive_with_fuel with default fuel should succeed");
+}
+
+/// 13. Malformed hand-crafted `Val`s (`Val::Ctor` field count mismatch, `Val::PartialCtor` bad `n_params`,
+///     `Val::Ind` mismatched parameter count in `ObsEq`) MUST NEVER panic!
+#[test]
+fn whitebox_malformed_vals_never_panic() {
+    let env = env_with_nat_and_bool();
+    let zero = nbe::eval(&env, &[], &Term::cnst("Nat.zero", vec![])).unwrap();
+
+    // 13a. `Val::Ctor` claiming to be `Nat.succ` (1 field) with 0 fields
+    let bad_ctor = Rc::new(Val::Ctor {
+        ind_name: "Nat".to_string(),
+        ctor_idx: 1, // Nat.succ expects 1 field!
+        levels: vec![],
+        params: vec![],
+        fields: vec![], // malformed: 0 fields
+    });
+    assert_eq!(
+        nbe::conv_val(&env, 0, &[], &bad_ctor, &bad_ctor, false).unwrap(),
+        false,
+        "malformed Val::Ctor with wrong field count must return Ok(false), not panic"
+    );
+
+    // 13b. `Val::PartialCtor` with `n_params > total_arity`
+    let bad_pctor = Rc::new(Val::PartialCtor {
+        ind_name: "Nat".to_string(),
+        ctor_idx: 1,
+        levels: vec![],
+        n_params: 5,
+        total_arity: 1,
+        args: vec![],
+    });
+    assert!(
+        nbe::apply(&env, bad_pctor, zero.clone()).is_err(),
+        "malformed PartialCtor with n_params > total_arity must return Err, not panic"
+    );
+
+    // 13c. `Val::Ind` with mismatched parameter counts in `ObsEq`
+    let ind_a = Rc::new(Val::Ind {
+        name: "Unregistered".to_string(),
+        levels: vec![],
+        params: vec![zero],
+    });
+    let ind_b = Rc::new(Val::Ind {
+        name: "Unregistered".to_string(),
+        levels: vec![],
+        params: vec![],
+    });
+    let eq_v = nbe::eval_obs_eq(
+        &env,
+        &Sort::Type(Level::one()),
+        Rc::new(Val::Sort(Sort::type0())),
+        ind_a,
+        ind_b,
+    )
+    .unwrap();
+    assert!(
+        matches!(eq_v.as_ref(), Val::EmptyS),
+        "Ind values with different parameter lengths must reduce to EmptyS"
+    );
 }

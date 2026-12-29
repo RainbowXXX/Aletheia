@@ -1472,7 +1472,7 @@ impl Environment {
 
     /// Build the full type of constructor `ctor_idx` of `ind`:
     /// `Π params, Π fields, Ind params`.
-    pub fn ctor_type(ind: &InductiveDecl, ctor_idx: usize) -> (Rc<Term>, Sort) {
+    pub(crate) fn ctor_type(ind: &InductiveDecl, ctor_idx: usize) -> (Rc<Term>, Sort) {
         let ctor = &ind.ctors[ctor_idx];
         let univ_levels: Vec<Rc<Level>> = ind.univ_params.iter().map(Level::param).collect();
         let n_params = ind.params.len();
@@ -1502,7 +1502,7 @@ impl Environment {
 
     /// Build the expected type of `branch[ctor_idx]` in `IndRec`.
     /// Given `ind` (already instantiated with `levels`), `params` (in outer context), `motive` (in outer context).
-    pub fn ind_branch_type(
+    pub(crate) fn ind_branch_type(
         ind: &InductiveDecl,
         levels: &[Rc<Level>],
         params: &[Rc<Term>],

@@ -1417,6 +1417,11 @@ pub fn apply_with_fuel(
             arity,
             args,
         } => {
+            if args.len() >= *arity {
+                return Err(KernelError(
+                    "NbE apply: malformed PartialInd arity".to_string(),
+                ));
+            }
             let mut next = args.clone();
             next.push(a);
             if next.len() == *arity {
@@ -1442,6 +1447,11 @@ pub fn apply_with_fuel(
             total_arity,
             args,
         } => {
+            if *n_params > *total_arity || args.len() >= *total_arity {
+                return Err(KernelError(
+                    "NbE apply: malformed PartialCtor arity".to_string(),
+                ));
+            }
             let mut next = args.clone();
             next.push(a);
             if next.len() == *total_arity {
@@ -1902,7 +1912,7 @@ fn eval_obs_eq_type(
                 params: p2,
             },
         ) => {
-            if n1 != n2 || ls1 != ls2 {
+            if n1 != n2 || ls1 != ls2 || p1.len() != p2.len() {
                 return Ok(Rc::new(Val::EmptyS));
             }
             if p1.is_empty() {
@@ -3240,6 +3250,9 @@ pub fn conv_val_with_fuel(
                 let Some(ctor) = ind.ctors.get(*c1) else {
                     return Ok(false);
                 };
+                if f1.len() != ctor.fields.len() {
+                    return Ok(false);
+                }
                 let lmap: BTreeMap<String, Rc<Level>> = ind
                     .univ_params
                     .iter()
