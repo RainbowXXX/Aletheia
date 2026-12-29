@@ -973,6 +973,185 @@ impl Term {
         }
     }
 
+    /// Collect all universe parameter names occurring anywhere in this term (for kernel scope check).
+    pub fn collect_level_params(&self, out: &mut Vec<String>) {
+        match self {
+            Term::Var(_) | Term::UnitS | Term::TtS | Term::EmptyS => {}
+            Term::Const(_, ls) => {
+                for l in ls {
+                    l.collect_params(out);
+                }
+            }
+            Term::Sort(s) => s.collect_params(out),
+            Term::Pi {
+                dom_sort,
+                cod_sort,
+                dom,
+                cod,
+                ..
+            } => {
+                dom_sort.collect_params(out);
+                cod_sort.collect_params(out);
+                dom.collect_level_params(out);
+                cod.collect_level_params(out);
+            }
+            Term::Lam { dom, body, .. } => {
+                dom.collect_level_params(out);
+                body.collect_level_params(out);
+            }
+            Term::App(f, a) => {
+                f.collect_level_params(out);
+                a.collect_level_params(out);
+            }
+            Term::Sigma {
+                fst_sort,
+                snd_sort,
+                fst,
+                snd,
+                ..
+            } => {
+                fst_sort.collect_params(out);
+                snd_sort.collect_params(out);
+                fst.collect_level_params(out);
+                snd.collect_level_params(out);
+            }
+            Term::Pair { fst, snd, sigma_ty } => {
+                fst.collect_level_params(out);
+                snd.collect_level_params(out);
+                sigma_ty.collect_level_params(out);
+            }
+            Term::Fst(p) | Term::Snd(p) => p.collect_level_params(out),
+            Term::Exfalso { target_ty, proof } => {
+                target_ty.collect_level_params(out);
+                proof.collect_level_params(out);
+            }
+            Term::ObsEq {
+                ty_sort,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                ty_sort.collect_params(out);
+                ty.collect_level_params(out);
+                lhs.collect_level_params(out);
+                rhs.collect_level_params(out);
+            }
+            Term::Refl { ty_sort, ty, val } => {
+                ty_sort.collect_params(out);
+                ty.collect_level_params(out);
+                val.collect_level_params(out);
+            }
+            Term::SubstS {
+                ty_sort,
+                ty,
+                motive,
+                lhs,
+                rhs,
+                eq,
+                proof,
+            } => {
+                ty_sort.collect_params(out);
+                ty.collect_level_params(out);
+                motive.collect_level_params(out);
+                lhs.collect_level_params(out);
+                rhs.collect_level_params(out);
+                eq.collect_level_params(out);
+                proof.collect_level_params(out);
+            }
+            Term::Cast {
+                level,
+                from,
+                to,
+                eq,
+                val,
+            } => {
+                level.collect_params(out);
+                from.collect_level_params(out);
+                to.collect_level_params(out);
+                eq.collect_level_params(out);
+                val.collect_level_params(out);
+            }
+            Term::CastRefl {
+                level,
+                ty,
+                eq,
+                val,
+            } => {
+                level.collect_params(out);
+                ty.collect_level_params(out);
+                eq.collect_level_params(out);
+                val.collect_level_params(out);
+            }
+            Term::Quot {
+                level,
+                ty,
+                rel,
+                equiv,
+            } => {
+                level.collect_params(out);
+                ty.collect_level_params(out);
+                rel.collect_level_params(out);
+                equiv.collect_level_params(out);
+            }
+            Term::QuotMk {
+                level,
+                ty,
+                rel,
+                equiv,
+                val,
+            } => {
+                level.collect_params(out);
+                ty.collect_level_params(out);
+                rel.collect_level_params(out);
+                equiv.collect_level_params(out);
+                val.collect_level_params(out);
+            }
+            Term::QuotRec {
+                level,
+                ty,
+                rel,
+                equiv,
+                motive_sort,
+                motive,
+                on_mk,
+                resp,
+                scrut,
+            } => {
+                level.collect_params(out);
+                ty.collect_level_params(out);
+                rel.collect_level_params(out);
+                equiv.collect_level_params(out);
+                motive_sort.collect_params(out);
+                motive.collect_level_params(out);
+                on_mk.collect_level_params(out);
+                resp.collect_level_params(out);
+                scrut.collect_level_params(out);
+            }
+            Term::IndRec {
+                levels,
+                motive_sort,
+                params,
+                motive,
+                branches,
+                scrut,
+                ..
+            } => {
+                for l in levels {
+                    l.collect_params(out);
+                }
+                motive_sort.collect_params(out);
+                for p in params {
+                    p.collect_level_params(out);
+                }
+                motive.collect_level_params(out);
+                for b in branches {
+                    b.collect_level_params(out);
+                }
+                scrut.collect_level_params(out);
+            }
+        }
+    }
+
     /// Pretty-print a core term given a stack of binder names (outermost first).
     pub fn pretty(&self, names: &[String]) -> String {
         // Special pretty-printing for Nat numerals!
@@ -1129,6 +1308,30 @@ impl fmt::Display for Term {
     }
 }
 
+/// Recursion shape of an inductive constructor field:
+/// - `NonRec`: does not mention the inductive type.
+/// - `Rec(doms)`: strictly positive recursive field `Π (z₁ : D₁) ... (zₖ : Dₖ), Ind params`.
+///   When `doms` is empty, this is direct recursion (e.g. `Nat.succ`);
+///   when non-empty, this is higher-order recursion (e.g. `W.sup (a : A) (f : B a → W A B)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecShape {
+    NonRec,
+    Rec(Vec<(String, Sort, Rc<Term>)>),
+}
+
+impl RecShape {
+    pub fn is_rec(&self) -> bool {
+        matches!(self, RecShape::Rec(_))
+    }
+
+    pub fn arity(&self) -> usize {
+        match self {
+            RecShape::NonRec => 0,
+            RecShape::Rec(doms) => doms.len(),
+        }
+    }
+}
+
 /// A field in a constructor telescope of an inductive type.
 #[derive(Clone, Debug)]
 pub struct FieldDecl {
@@ -1137,8 +1340,8 @@ pub struct FieldDecl {
     pub ty: Rc<Term>,
     /// Sort of `ty`.
     pub sort: Sort,
-    /// Whether this field is directly recursive (`Ind params`).
-    pub is_rec: bool,
+    /// Strictly positive recursion shape (none, direct, or higher-order `Π doms, Ind params`).
+    pub rec_shape: RecShape,
 }
 
 /// A constructor of an inductive type.
@@ -1310,13 +1513,36 @@ impl Environment {
             field_binder_pos.push(this_pos);
             binders.push((field.name.clone(), f_sort, f_ty));
 
-            if field.is_rec {
-                // `ih_j : motive f_j` in context with `binders.len()` binders pushed.
+            if let RecShape::Rec(ref doms) = field.rec_shape {
+                // `ih_j : Π (z₁ : D₁') ... (zₖ : Dₖ'), motive (f_j z₁ ... zₖ)`
                 let depth = binders.len();
-                let shifted_motive = motive.shift(depth as isize, 0);
-                let f_var = Term::var(0); // `f_j` was just pushed!
-                let ih_ty = Term::app(shifted_motive, f_var);
-                binders.push((format!("ih_{}", field.name), motive_sort.clone(), ih_ty));
+                let k = doms.len();
+                let mut remapped_doms = Vec::with_capacity(k);
+                for (r, (z_name, z_sort, z_ty)) in doms.iter().enumerate() {
+                    let z_ty_lvl = z_ty.subst_levels(&level_map);
+                    let z_ty_remapped = remap_ind_field_ty_with_inner(
+                        &z_ty_lvl,
+                        r,
+                        n_params,
+                        j,
+                        params,
+                        &field_binder_pos,
+                        depth,
+                    );
+                    remapped_doms.push((z_name.clone(), z_sort.subst(&level_map), z_ty_remapped));
+                }
+                let mut f_app = Term::var(k); // `f_j` was pushed right before `z_0..z_{k-1}`
+                for r in 0..k {
+                    f_app = Term::app(f_app, Term::var(k - 1 - r));
+                }
+                let mut ih_ty = Term::app(motive.shift((depth + k) as isize, 0), f_app);
+                let mut ih_sort = motive_sort.clone();
+                for (z_name, z_sort, z_ty) in remapped_doms.into_iter().rev() {
+                    let next_sort = Sort::pi_sort(&z_sort, &ih_sort);
+                    ih_ty = Term::pi(z_name, z_sort, ih_sort, z_ty, ih_ty);
+                    ih_sort = next_sort;
+                }
+                binders.push((format!("ih_{}", field.name), ih_sort, ih_ty));
             }
         }
 
@@ -1345,6 +1571,26 @@ impl Environment {
 /// into an outer context extended with `current_depth` binders, where `field_k` lives at binder position `field_binder_pos[k]`.
 fn remap_ind_field_ty(
     ty: &Term,
+    n_params: usize,
+    n_prev_fields: usize,
+    params: &[Rc<Term>],
+    field_binder_pos: &[usize],
+    current_depth: usize,
+) -> Rc<Term> {
+    remap_ind_field_ty_with_inner(
+        ty,
+        0,
+        n_params,
+        n_prev_fields,
+        params,
+        field_binder_pos,
+        current_depth,
+    )
+}
+
+fn remap_ind_field_ty_with_inner(
+    ty: &Term,
+    initial_inner: usize,
     n_params: usize,
     n_prev_fields: usize,
     params: &[Rc<Term>],
@@ -1499,5 +1745,13 @@ fn remap_ind_field_ty(
             }),
         }
     }
-    go(ty, 0, n_params, n_prev_fields, params, field_binder_pos, current_depth)
+    go(
+        ty,
+        initial_inner,
+        n_params,
+        n_prev_fields,
+        params,
+        field_binder_pos,
+        current_depth,
+    )
 }

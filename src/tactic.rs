@@ -549,7 +549,7 @@ fn apply_tactic(
                     bbinders.push((field.name.clone(), dt));
                     cur_bty = nbe::apply_closure(&elab.env, cod, vv);
 
-                    if field.is_rec {
+                    if field.rec_shape.is_rec() {
                         let Val::Pi {
                             dom: idom,
                             cod: icod,

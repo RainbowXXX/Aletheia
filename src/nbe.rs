@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use crate::core::{DeclEntry, Environment, Term};
+use crate::core::{DeclEntry, Environment, RecShape, Term};
 use crate::level::{Level, Sort};
 
 /// De Bruijn level (0 = outermost variable in scope).
@@ -97,7 +97,35 @@ pub enum Closure {
         eq_ty: Rc<Val>,
         x: Rc<Val>,
     },
-    /// Lambda created by `cast` on `Pi` types:
+    /// Second component of type equality on `Pi` when `dom_sort == SProp`:
+    /// `λ eA. ∀ (x' : dom2), cod1 (eA.1 x') ~[cod_sort] cod2 x'`.
+    ObsEqTypePiSPropOuter {
+        cod_sort: Sort,
+        cod1: Box<Closure>,
+        dom2: Rc<Val>,
+        cod2: Box<Closure>,
+    },
+    ObsEqTypePiSPropInner {
+        cod_sort: Sort,
+        cod1: Box<Closure>,
+        cod2: Box<Closure>,
+        eq_dom: Rc<Val>,
+    },
+    /// Second component of type equality on `Sigma` when `fst_sort == SProp`:
+    /// `λ eA. ∀ (x : fst1), snd1 x ~[snd_sort] snd2 (eA.1 x)`.
+    ObsEqTypeSigmaSPropOuter {
+        snd_sort: Sort,
+        fst1: Rc<Val>,
+        snd1: Box<Closure>,
+        snd2: Box<Closure>,
+    },
+    ObsEqTypeSigmaSPropInner {
+        snd_sort: Sort,
+        snd1: Box<Closure>,
+        snd2: Box<Closure>,
+        eq_fst: Rc<Val>,
+    },
+    /// Lambda created by `cast` on `Pi` types (`Type → Type`):
     /// `λ x'. let x = cast dom2 dom1 e.1 x' in cast (cod1 x) (cod2 x') (e.2 x') (fun x)`.
     CastPi {
         dom_level: Rc<Level>,
@@ -108,6 +136,36 @@ pub enum Closure {
         cod2: Box<Closure>,
         eq: Rc<Val>,
         fun: Rc<Val>,
+    },
+    /// Lambda created by `cast` on `Pi` types (`SProp → Type`):
+    /// `λ x'. let x = e.1.1 x' in cast (cod1 x) (cod2 x') (e.2 x') (fun x)`.
+    CastPiSProp {
+        cod_level: Rc<Level>,
+        cod1: Box<Closure>,
+        cod2: Box<Closure>,
+        eq: Rc<Val>,
+        fun: Rc<Val>,
+    },
+    /// Higher-order induction hypothesis closure for `RecShape::Rec(doms)` (`W`-types, Brouwer ordinals, etc.):
+    /// Collects `remaining_doms` arguments, applies `field_fn` to them, then invokes `eval_ind_rec`.
+    IndRecIH {
+        ind_name: String,
+        levels: Vec<Rc<Level>>,
+        motive_sort: Sort,
+        params: Vec<Rc<Val>>,
+        motive: Rc<Val>,
+        branches: Vec<Rc<Val>>,
+        field_fn: Rc<Val>,
+        /// Remaining domain types `(name, term)` evaluated in `dom_env`!
+        remaining_doms: Vec<(String, Rc<Term>)>,
+        dom_env: Vec<Rc<Val>>,
+    },
+    /// Closure unpacking a left-associated nested Sigma tuple `((v_0, v_1), ...)` of length `arity`
+    /// and evaluating `body` in `prefix_env ++ [v_0, ..., v_{arity-1}]`.
+    UnpackTupleEval {
+        prefix_env: Vec<Rc<Val>>,
+        arity: usize,
+        body: Rc<Term>,
     },
     /// Congruence motive `λ z. f lhs ~[cod_ty] f z`.
     CongMotive {
@@ -750,6 +808,74 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             let rhs = apply(genv, apply(genv, rel2.clone(), x2), y2);
             eval_obs_eq(genv, &Sort::type0(), Rc::new(Val::Sort(Sort::SProp)), lhs, rhs)
         }
+        Closure::ObsEqTypePiSPropOuter {
+            cod_sort,
+            cod1,
+            dom2,
+            cod2,
+        } => Rc::new(Val::Pi {
+            name: "x".to_string(),
+            dom_sort: Sort::SProp,
+            cod_sort: Sort::SProp,
+            dom: dom2.clone(),
+            cod: Closure::ObsEqTypePiSPropInner {
+                cod_sort: cod_sort.clone(),
+                cod1: cod1.clone(),
+                cod2: cod2.clone(),
+                eq_dom: arg,
+            },
+        }),
+        Closure::ObsEqTypePiSPropInner {
+            cod_sort,
+            cod1,
+            cod2,
+            eq_dom,
+        } => {
+            let x1 = apply(genv, proj_fst(eq_dom.clone()), arg.clone());
+            let c1 = apply_closure(genv, cod1, x1);
+            let c2 = apply_closure(genv, cod2, arg);
+            eval_obs_eq(
+                genv,
+                &cod_sort.sort_of(),
+                Rc::new(Val::Sort(cod_sort.clone())),
+                c1,
+                c2,
+            )
+        }
+        Closure::ObsEqTypeSigmaSPropOuter {
+            snd_sort,
+            fst1,
+            snd1,
+            snd2,
+        } => Rc::new(Val::Pi {
+            name: "x".to_string(),
+            dom_sort: Sort::SProp,
+            cod_sort: Sort::SProp,
+            dom: fst1.clone(),
+            cod: Closure::ObsEqTypeSigmaSPropInner {
+                snd_sort: snd_sort.clone(),
+                snd1: snd1.clone(),
+                snd2: snd2.clone(),
+                eq_fst: arg,
+            },
+        }),
+        Closure::ObsEqTypeSigmaSPropInner {
+            snd_sort,
+            snd1,
+            snd2,
+            eq_fst,
+        } => {
+            let x2 = apply(genv, proj_fst(eq_fst.clone()), arg.clone());
+            let s1 = apply_closure(genv, snd1, arg);
+            let s2 = apply_closure(genv, snd2, x2);
+            eval_obs_eq(
+                genv,
+                &snd_sort.sort_of(),
+                Rc::new(Val::Sort(snd_sort.clone())),
+                s1,
+                s2,
+            )
+        }
         Closure::CastPi {
             dom_level,
             cod_level,
@@ -769,6 +895,77 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             let fx = apply(genv, fun.clone(), x1);
             eval_cast(genv, cod_level, c1, c2, eq_cod, fx)
         }
+        Closure::CastPiSProp {
+            cod_level,
+            cod1,
+            cod2,
+            eq,
+            fun,
+        } => {
+            let eq_dom = proj_fst(eq.clone());
+            let eq_cod_fn = proj_snd(eq.clone());
+            let x1 = apply(genv, proj_fst(eq_dom), arg.clone());
+            let c1 = apply_closure(genv, cod1, x1.clone());
+            let c2 = apply_closure(genv, cod2, arg.clone());
+            let eq_cod = apply(genv, eq_cod_fn, arg);
+            let fx = apply(genv, fun.clone(), x1);
+            eval_cast(genv, cod_level, c1, c2, eq_cod, fx)
+        }
+        Closure::IndRecIH {
+            ind_name,
+            levels,
+            motive_sort,
+            params,
+            motive,
+            branches,
+            field_fn,
+            remaining_doms,
+            dom_env,
+        } => {
+            let next_fn = apply(genv, field_fn.clone(), arg.clone());
+            if remaining_doms.is_empty() {
+                eval_ind_rec(
+                    genv,
+                    ind_name,
+                    levels,
+                    motive_sort,
+                    params.clone(),
+                    motive.clone(),
+                    branches.clone(),
+                    next_fn,
+                )
+            } else {
+                let mut next_env = dom_env.clone();
+                next_env.push(arg);
+                let (next_name, next_dom_t) = &remaining_doms[0];
+                let next_dom_v = eval(genv, &next_env, next_dom_t);
+                Rc::new(Val::Lam {
+                    name: next_name.clone(),
+                    dom: next_dom_v,
+                    body: Closure::IndRecIH {
+                        ind_name: ind_name.clone(),
+                        levels: levels.clone(),
+                        motive_sort: motive_sort.clone(),
+                        params: params.clone(),
+                        motive: motive.clone(),
+                        branches: branches.clone(),
+                        field_fn: next_fn,
+                        remaining_doms: remaining_doms[1..].to_vec(),
+                        dom_env: next_env,
+                    },
+                })
+            }
+        }
+        Closure::UnpackTupleEval {
+            prefix_env,
+            arity,
+            body,
+        } => {
+            let mut env = prefix_env.clone();
+            let unpacked = unpack_left_tuple(arg, *arity);
+            env.extend(unpacked);
+            eval(genv, &env, body)
+        }
         Closure::CongMotive {
             cod_sort,
             cod_ty,
@@ -779,6 +976,71 @@ pub fn apply_closure(genv: &Environment, cl: &Closure, arg: Rc<Val>) -> Rc<Val> 
             eval_obs_eq(genv, cod_sort, cod_ty.clone(), fun_lhs.clone(), fz)
         }
     }
+}
+
+/// Pack values `[v_0, ..., v_{n-1}]` into a left-associated nested Pair `((v_0, v_1), ...)`.
+fn pack_left_tuple(vals: &[Rc<Val>], sigma_types: &[Rc<Val>]) -> Rc<Val> {
+    assert!(!vals.is_empty());
+    let mut acc = vals[0].clone();
+    for i in 1..vals.len() {
+        acc = Rc::new(Val::Pair {
+            fst: acc,
+            snd: vals[i].clone(),
+            sigma_ty: sigma_types[i].clone(),
+        });
+    }
+    acc
+}
+
+/// Unpack a left-associated nested Pair of length `arity` back into `[v_0, ..., v_{arity-1}]`.
+fn unpack_left_tuple(val: Rc<Val>, arity: usize) -> Vec<Rc<Val>> {
+    if arity == 0 {
+        return Vec::new();
+    }
+    if arity == 1 {
+        return vec![val];
+    }
+    let mut out = Vec::with_capacity(arity);
+    let mut cur = val;
+    for _ in (1..arity).rev() {
+        out.push(proj_snd(cur.clone()));
+        cur = proj_fst(cur);
+    }
+    out.push(cur);
+    out.reverse();
+    out
+}
+
+/// Compute intermediate packed Sigma types `[T_0, Σ T_0 T_1, ...]` for `pack_left_tuple`.
+fn pack_telescope_stages(
+    genv: &Environment,
+    prefix_env: &[Rc<Val>],
+    specs: &[(String, Sort, Rc<Term>)],
+) -> (Vec<Sort>, Vec<Rc<Val>>) {
+    let mut sorts = Vec::with_capacity(specs.len());
+    let mut tys = Vec::with_capacity(specs.len());
+    let mut cur_sort = specs[0].1.clone();
+    let mut cur_ty = eval(genv, prefix_env, &specs[0].2);
+    sorts.push(cur_sort.clone());
+    tys.push(cur_ty.clone());
+    for k in 1..specs.len() {
+        let next_sort = Sort::sigma_sort(&cur_sort, &specs[k].1);
+        cur_ty = Rc::new(Val::Sigma {
+            name: format!("_p{k}"),
+            fst_sort: cur_sort,
+            snd_sort: specs[k].1.clone(),
+            fst: cur_ty,
+            snd: Closure::UnpackTupleEval {
+                prefix_env: prefix_env.to_vec(),
+                arity: k,
+                body: specs[k].2.clone(),
+            },
+        });
+        cur_sort = next_sort;
+        sorts.push(cur_sort.clone());
+        tys.push(cur_ty.clone());
+    }
+    (sorts, tys)
 }
 
 /// Build semantic `cong fun eq : fun lhs ~[cod_ty] fun rhs` using `SubstS`.
@@ -1034,26 +1296,25 @@ pub fn eval_obs_eq(
                             .cloned()
                             .zip(levels.iter().cloned())
                             .collect();
-                        // Build conjunction of field observational equalities.
-                        let mut eqs = Vec::new();
-                        let mut field_env = params.clone();
-                        for (idx, field) in ctor.fields.iter().enumerate() {
-                            let fty_term = field.ty.subst_levels(&lmap);
-                            let fty_val = eval(genv, &field_env, &fty_term);
-                            let fsort = field.sort.subst(&lmap);
-                            let feq = eval_obs_eq(
-                                genv,
-                                &fsort,
-                                fty_val,
-                                f1[idx].clone(),
-                                f2[idx].clone(),
-                            );
-                            eqs.push(feq);
-                            field_env.push(f1[idx].clone());
-                        }
-                        let mut iter = eqs.into_iter().rev();
-                        let last = iter.next().unwrap();
-                        return iter.fold(last, |acc, e| Val::and_s(e, acc));
+                        // Pack constructor fields into a dependent Sigma telescope so dependent fields
+                        // (e.g. `W.sup (a : A) (f : B a → W A B)`) get exact cast-mediated equality!
+                        let specs: Vec<(String, Sort, Rc<Term>)> = ctor
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.name.clone(),
+                                    f.sort.subst(&lmap),
+                                    f.ty.subst_levels(&lmap),
+                                )
+                            })
+                            .collect();
+                        let (sorts, stages) = pack_telescope_stages(genv, params, &specs);
+                        let pack_sort = sorts.last().unwrap();
+                        let pack_ty = stages.last().unwrap().clone();
+                        let lhs_pack = pack_left_tuple(f1, &stages);
+                        let rhs_pack = pack_left_tuple(f2, &stages);
+                        return eval_obs_eq(genv, pack_sort, pack_ty, lhs_pack, rhs_pack);
                     }
                 }
             }
@@ -1121,16 +1382,18 @@ fn eval_obs_eq_type(
                         dom2.clone(),
                         dom1.clone(),
                     );
-                    let c1 = apply_closure(genv, cod1, Val::neu(Neutral::Var(0)));
-                    let c2 = apply_closure(genv, cod2, Val::neu(Neutral::Var(0)));
-                    let eq_cod = eval_obs_eq(
-                        genv,
-                        &cs1.sort_of(),
-                        Rc::new(Val::Sort(cs1.clone())),
-                        c1,
-                        c2,
-                    );
-                    Val::and_s(eq_dom, eq_cod)
+                    Rc::new(Val::Sigma {
+                        name: "eA".to_string(),
+                        fst_sort: Sort::SProp,
+                        snd_sort: Sort::SProp,
+                        fst: eq_dom,
+                        snd: Closure::ObsEqTypePiSPropOuter {
+                            cod_sort: cs1.clone(),
+                            cod1: Box::new(cod1.clone()),
+                            dom2: dom2.clone(),
+                            cod2: Box::new(cod2.clone()),
+                        },
+                    })
                 }
                 Sort::Type(dom_lvl) => {
                     let eq_dom = eval_obs_eq(
@@ -1185,16 +1448,18 @@ fn eval_obs_eq_type(
                         fst1.clone(),
                         fst2.clone(),
                     );
-                    let s1 = apply_closure(genv, snd1, Val::neu(Neutral::Var(0)));
-                    let s2 = apply_closure(genv, snd2, Val::neu(Neutral::Var(0)));
-                    let eq_snd = eval_obs_eq(
-                        genv,
-                        &ss1.sort_of(),
-                        Rc::new(Val::Sort(ss1.clone())),
-                        s1,
-                        s2,
-                    );
-                    Val::and_s(eq_fst, eq_snd)
+                    Rc::new(Val::Sigma {
+                        name: "eA".to_string(),
+                        fst_sort: Sort::SProp,
+                        snd_sort: Sort::SProp,
+                        fst: eq_fst,
+                        snd: Closure::ObsEqTypeSigmaSPropOuter {
+                            snd_sort: ss1.clone(),
+                            fst1: fst1.clone(),
+                            snd1: Box::new(snd1.clone()),
+                            snd2: Box::new(snd2.clone()),
+                        },
+                    })
                 }
                 Sort::Type(fst_lvl) => {
                     let eq_fst = eval_obs_eq(
@@ -1284,23 +1549,23 @@ fn eval_obs_eq_type(
                     .cloned()
                     .zip(ls1.iter().cloned())
                     .collect();
-                let mut eqs = Vec::new();
-                let mut env = Vec::new();
-                for (i, param) in ind.params.iter().enumerate() {
-                    let pty = eval(genv, &env, &param.ty.subst_levels(&lmap));
-                    let psort = param.sort.subst(&lmap);
-                    eqs.push(eval_obs_eq(
-                        genv,
-                        &psort,
-                        pty,
-                        p1[i].clone(),
-                        p2[i].clone(),
-                    ));
-                    env.push(p1[i].clone());
-                }
-                let mut iter = eqs.into_iter().rev();
-                let last = iter.next().unwrap();
-                return iter.fold(last, |acc, e| Val::and_s(e, acc));
+                let specs: Vec<(String, Sort, Rc<Term>)> = ind
+                    .params
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            p.sort.subst(&lmap),
+                            p.ty.subst_levels(&lmap),
+                        )
+                    })
+                    .collect();
+                let (sorts, stages) = pack_telescope_stages(genv, &[], &specs);
+                let pack_sort = sorts.last().unwrap();
+                let pack_ty = stages.last().unwrap().clone();
+                let lhs_pack = pack_left_tuple(p1, &stages);
+                let rhs_pack = pack_left_tuple(p2, &stages);
+                return eval_obs_eq(genv, pack_sort, pack_ty, lhs_pack, rhs_pack);
             }
             Rc::new(Val::UnitS)
         }
@@ -1343,7 +1608,8 @@ pub fn eval_cast(
             },
         ) if n1 == n2 && p1.is_empty() && p2.is_empty() => val,
 
-        // Parameterized inductives cast constructor-by-constructor when val is a constructor
+        // Parameterized inductives cast constructor-by-constructor when val is a constructor,
+        // deriving genuine `SubstS` congruence proofs for every field type from `eq : Ind p1 ~ Ind p2`!
         (
             Val::Ind {
                 name: n1,
@@ -1364,8 +1630,6 @@ pub fn eval_cast(
             } = val.as_ref()
             {
                 if ind_name == n1 {
-                    // For single-parameter inductives like `List A`, cast fields if possible;
-                    // if params are identical we can preserve directly or rebuild with cast.
                     if let Some(ind) = genv.get_inductive(n1) {
                         let ctor = &ind.ctors[*ctor_idx];
                         let lmap: BTreeMap<String, Rc<Level>> = ind
@@ -1374,26 +1638,119 @@ pub fn eval_cast(
                             .cloned()
                             .zip(ls1.iter().cloned())
                             .collect();
+
+                        // Start with the packed parameter telescope `[param_0, ..., param_{m-1}]`
+                        // and `cur_eq : pack(p1) ~[Sig_params] pack(p2)` (which IS `eq`!).
+                        let mut specs: Vec<(String, Sort, Rc<Term>)> = ind
+                            .params
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.name.clone(),
+                                    p.sort.subst(&lmap),
+                                    p.ty.subst_levels(&lmap),
+                                )
+                            })
+                            .collect();
+                        let (mut stage_sorts, mut stage_tys) =
+                            pack_telescope_stages(genv, &[], &specs);
+                        let mut pack1 = pack_left_tuple(p1, &stage_tys);
+                        let mut pack2 = pack_left_tuple(p2, &stage_tys);
+                        let mut cur_eq = eq;
+
                         let mut new_fields = Vec::with_capacity(fields.len());
                         let mut env1 = p1.clone();
                         let mut env2 = p2.clone();
+
                         for (i, field) in ctor.fields.iter().enumerate() {
                             let fty_t = field.ty.subst_levels(&lmap);
                             let fty1 = eval(genv, &env1, &fty_t);
                             let fty2 = eval(genv, &env2, &fty_t);
                             let fsort = field.sort.subst(&lmap);
-                            let new_f = match fsort {
-                                Sort::SProp => fields[i].clone(),
+
+                            // Genuine OTT congruence proof `field_eq : fty1 ~[fsort] fty2`
+                            // via `SubstS` over the current packed telescope!
+                            let pack_sort = stage_sorts.last().unwrap().clone();
+                            let pack_ty = stage_tys.last().unwrap().clone();
+                            let fty_cl = Closure::UnpackTupleEval {
+                                prefix_env: Vec::new(),
+                                arity: specs.len(),
+                                body: fty_t.clone(),
+                            };
+                            let field_eq = make_cong_val(
+                                pack_sort.clone(),
+                                pack_ty.clone(),
+                                fsort.sort_of(),
+                                Rc::new(Val::Sort(fsort.clone())),
+                                fty_cl,
+                                pack1.clone(),
+                                pack2.clone(),
+                                fty1.clone(),
+                                cur_eq.clone(),
+                            );
+
+                            let new_f = match &fsort {
+                                Sort::SProp => {
+                                    // `field_eq : fty1 ~[SProp] fty2 ≡ (fty1 → fty2) ∧ (fty2 → fty1)`
+                                    apply(genv, proj_fst(field_eq), fields[i].clone())
+                                }
                                 Sort::Type(flvl) => {
-                                    // Cast field along the parameter equality
-                                    let field_eq = Val::neu(Neutral::Refl {
-                                        ty_sort: Sort::Type(Level::succ(flvl.clone())),
-                                        ty: Rc::new(Val::Sort(Sort::Type(flvl.clone()))),
-                                        val: fty1.clone(),
-                                    });
-                                    eval_cast(genv, &flvl, fty1, fty2, field_eq, fields[i].clone())
+                                    eval_cast(genv, flvl, fty1, fty2.clone(), field_eq, fields[i].clone())
                                 }
                             };
+
+                            // Extend packed telescope for subsequent dependent fields (e.g. `W.sup`)
+                            if i + 1 < ctor.fields.len() {
+                                let next_sort = Sort::sigma_sort(&pack_sort, &fsort);
+                                let next_ty = Rc::new(Val::Sigma {
+                                    name: format!("_f{i}"),
+                                    fst_sort: pack_sort.clone(),
+                                    snd_sort: fsort.clone(),
+                                    fst: pack_ty.clone(),
+                                    snd: Closure::UnpackTupleEval {
+                                        prefix_env: Vec::new(),
+                                        arity: specs.len(),
+                                        body: fty_t.clone(),
+                                    },
+                                });
+                                specs.push((field.name.clone(), fsort.clone(), fty_t));
+                                stage_sorts.push(next_sort.clone());
+                                stage_tys.push(next_ty.clone());
+
+                                pack1 = Rc::new(Val::Pair {
+                                    fst: pack1,
+                                    snd: fields[i].clone(),
+                                    sigma_ty: next_ty.clone(),
+                                });
+                                pack2 = Rc::new(Val::Pair {
+                                    fst: pack2,
+                                    snd: new_f.clone(),
+                                    sigma_ty: next_ty.clone(),
+                                });
+                                let snd_eq = if fsort.is_sprop() {
+                                    Rc::new(Val::TtS)
+                                } else {
+                                    // `cast fty1 fty2 field_eq fields[i] ~[fty2] new_f` holds by `refl new_f`!
+                                    Val::neu(Neutral::Refl {
+                                        ty_sort: fsort,
+                                        ty: fty2,
+                                        val: new_f.clone(),
+                                    })
+                                };
+                                let eq_sig_ty = eval_obs_eq(
+                                    genv,
+                                    &next_sort,
+                                    next_ty,
+                                    pack1.clone(),
+                                    pack2.clone(),
+                                );
+                                cur_eq = Rc::new(Val::Pair {
+                                    fst: cur_eq,
+                                    snd: snd_eq,
+                                    sigma_ty: eq_sig_ty,
+                                });
+                            }
+
                             env1.push(fields[i].clone());
                             env2.push(new_f.clone());
                             new_fields.push(new_f);
@@ -1417,7 +1774,7 @@ pub fn eval_cast(
             })
         }
 
-        // Functions: `cast (Π A B) (Π A' B') e f  ⟶  λ x'. cast ... (f (cast ... x'))`
+        // Functions (`Type → Type`): `cast (Π A B) (Π A' B') e f  ⟶  λ x'. cast ... (f (cast ... x'))`
         (
             Val::Pi {
                 name,
@@ -1448,7 +1805,35 @@ pub fn eval_cast(
             },
         }),
 
-        // Pairs: `cast (Σ A B) (Σ A' B') e p  ⟶  (cast A A' e.1 p.1, cast B B' (e.2 p.1) p.2)`
+        // Functions (`SProp → Type`): `cast (P → B) (Q → B') e f  ⟶  λ q. cast ... (f (e.1.1 q))`
+        (
+            Val::Pi {
+                name,
+                dom_sort: Sort::SProp,
+                cod_sort: Sort::Type(cod_lvl),
+                cod: cod1,
+                ..
+            },
+            Val::Pi {
+                dom_sort: Sort::SProp,
+                cod_sort: Sort::Type(_),
+                dom: dom2,
+                cod: cod2,
+                ..
+            },
+        ) => Rc::new(Val::Lam {
+            name: name.clone(),
+            dom: dom2.clone(),
+            body: Closure::CastPiSProp {
+                cod_level: cod_lvl.clone(),
+                cod1: Box::new(cod1.clone()),
+                cod2: Box::new(cod2.clone()),
+                eq,
+                fun: val,
+            },
+        }),
+
+        // Pairs (`Type × Type`): `cast (Σ A B) (Σ A' B') e p  ⟶  (cast A A' e.1 p.1, cast B B' (e.2 p.1) p.2)`
         (
             Val::Sigma {
                 fst_sort: Sort::Type(fst_lvl),
@@ -1470,6 +1855,68 @@ pub fn eval_cast(
             let eq1 = proj_fst(eq.clone());
             let eq2_fn = proj_snd(eq);
             let new_p1 = eval_cast(genv, fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
+            let b1 = apply_closure(genv, snd1, p1.clone());
+            let b2 = apply_closure(genv, snd2, new_p1.clone());
+            let eq2 = apply(genv, eq2_fn, p1);
+            let new_p2 = eval_cast(genv, snd_lvl, b1, b2, eq2, p2);
+            Rc::new(Val::Pair {
+                fst: new_p1,
+                snd: new_p2,
+                sigma_ty: to,
+            })
+        }
+
+        // Subtypes (`Type × SProp`, i.e. `{x : A // P x}`):
+        // `cast {x:A // P x} {x:B // Q x} e p  ⟶  ⟨cast A B e.1 p.1, (e.2 p.1).1 p.2⟩`
+        (
+            Val::Sigma {
+                fst_sort: Sort::Type(fst_lvl),
+                snd_sort: Sort::SProp,
+                fst: fst1,
+                ..
+            },
+            Val::Sigma {
+                fst_sort: Sort::Type(_),
+                snd_sort: Sort::SProp,
+                fst: fst2,
+                ..
+            },
+        ) => {
+            let p1 = proj_fst(val.clone());
+            let p2 = proj_snd(val);
+            let eq1 = proj_fst(eq.clone());
+            let eq2_fn = proj_snd(eq);
+            let new_p1 = eval_cast(genv, fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
+            let eq2 = apply(genv, eq2_fn, p1);
+            let new_p2 = apply(genv, proj_fst(eq2), p2);
+            Rc::new(Val::Pair {
+                fst: new_p1,
+                snd: new_p2,
+                sigma_ty: to,
+            })
+        }
+
+        // Pairs (`SProp × Type`):
+        // `cast (Σ h:P, B h) (Σ h:Q, B' h) e p  ⟶  ⟨e.1.1 p.1, cast (B p.1) (B' p1') (e.2 p.1) p.2⟩`
+        (
+            Val::Sigma {
+                fst_sort: Sort::SProp,
+                snd_sort: Sort::Type(snd_lvl),
+                snd: snd1,
+                ..
+            },
+            Val::Sigma {
+                fst_sort: Sort::SProp,
+                snd_sort: Sort::Type(_),
+                snd: snd2,
+                ..
+            },
+        ) => {
+            let p1 = proj_fst(val.clone());
+            let p2 = proj_snd(val);
+            let eq1 = proj_fst(eq.clone());
+            let eq2_fn = proj_snd(eq);
+            let new_p1 = apply(genv, proj_fst(eq1), p1.clone());
             let b1 = apply_closure(genv, snd1, p1.clone());
             let b2 = apply_closure(genv, snd2, new_p1.clone());
             let eq2 = apply(genv, eq2_fn, p1);
@@ -1577,24 +2024,60 @@ fn eval_ind_rec(
             let ind = genv
                 .get_inductive(ind_name)
                 .expect("Inductive missing in env");
+            let lmap: BTreeMap<String, Rc<Level>> = ind
+                .univ_params
+                .iter()
+                .cloned()
+                .zip(levels.iter().cloned())
+                .collect();
             let ctor = &ind.ctors[*ctor_idx];
             let mut acc = branches[*ctor_idx].clone();
+            let mut fenv = params.clone();
             for (i, field) in ctor.fields.iter().enumerate() {
                 let fv = fields[i].clone();
                 acc = apply(genv, acc, fv.clone());
-                if field.is_rec {
-                    let ih = eval_ind_rec(
-                        genv,
-                        ind_name,
-                        levels,
-                        motive_sort,
-                        params.clone(),
-                        motive.clone(),
-                        branches.clone(),
-                        fv,
-                    );
-                    acc = apply(genv, acc, ih);
+                match &field.rec_shape {
+                    RecShape::NonRec => {}
+                    RecShape::Rec(doms) if doms.is_empty() => {
+                        let ih = eval_ind_rec(
+                            genv,
+                            ind_name,
+                            levels,
+                            motive_sort,
+                            params.clone(),
+                            motive.clone(),
+                            branches.clone(),
+                            fv.clone(),
+                        );
+                        acc = apply(genv, acc, ih);
+                    }
+                    RecShape::Rec(doms) => {
+                        // Higher-order IH: `λ (z_1 : D_1) ... (z_k : D_k), eval_ind_rec(..., fv z_1 ... z_k)`
+                        let inst_doms: Vec<(String, Rc<Term>)> = doms
+                            .iter()
+                            .map(|(zn, _, zt)| (zn.clone(), zt.subst_levels(&lmap)))
+                            .collect();
+                        let (first_name, first_dom_t) = &inst_doms[0];
+                        let first_dom_v = eval(genv, &fenv, first_dom_t);
+                        let ih = Rc::new(Val::Lam {
+                            name: first_name.clone(),
+                            dom: first_dom_v,
+                            body: Closure::IndRecIH {
+                                ind_name: ind_name.to_string(),
+                                levels: levels.to_vec(),
+                                motive_sort: motive_sort.clone(),
+                                params: params.clone(),
+                                motive: motive.clone(),
+                                branches: branches.clone(),
+                                field_fn: fv.clone(),
+                                remaining_doms: inst_doms[1..].to_vec(),
+                                dom_env: fenv.clone(),
+                            },
+                        });
+                        acc = apply(genv, acc, ih);
+                    }
                 }
+                fenv.push(fv);
             }
             acc
         }

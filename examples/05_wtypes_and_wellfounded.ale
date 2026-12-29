@@ -1,0 +1,137 @@
+import prelude
+
+/-
+  Example 05: Minimal TCB Expressiveness — W-Types, Brouwer Ordinals,
+  Fordism-Encoded `Vec`, and Pure-Library Well-Founded Accessibility (`Acc` / `AccT`)
+
+  Demonstrates that Aletheia's MINIMAL kernel (no indexed inductives, no mutual inductives,
+  just higher-order strictly positive inductives + OTT + SProp) expresses:
+  1. Martin-Löf W-types (`W A B`) with dependent constructor equality and `W.fold`
+  2. Infinitely branching Brouwer ordinal trees (`OrdTree`) with higher-order recursion & induction
+  3. Indexed length-verified vectors `Vec A n` purely as a subtype (`List` + `SProp`), with zero UIP pain
+  4. Well-founded accessibility both propositionally (`Acc` via impredicative `SProp`)
+     and computationally (`AccT` via `W` + `SProp`) — with ZERO kernel extensions!
+-/
+
+-- ==================== 1. Martin-Löf W-Types ====================
+
+inductive W.{u} (A : Type u) (B : A → Type u) : Type u where
+  | sup (a : A) (f : B a → W.{u} A B)
+
+/-- Fold / catamorphism over any W-type (compiles directly to `W.rec`)! -/
+def W.fold.{u, v} {A : Type u} {B : A → Type u} {C : Type v}
+    (alg : ∀ (a : A), (B a → C) → C) (w : W.{u} A B) : C :=
+  match w with
+  | W.sup a f => alg a (fun b => W.fold alg (f b))
+
+/-- Extract the root label of any W-tree. -/
+def W.root.{u} {A : Type u} {B : A → Type u} (w : W.{u} A B) : A :=
+  match w with
+  | W.sup a _ => a
+
+-- ==================== 2. Countably Branching Brouwer Ordinals ====================
+
+inductive OrdTree : Type where
+  | zero
+  | succ (t : OrdTree)
+  | lim (f : Nat → OrdTree)
+
+/-- Ordinal addition with higher-order recursion on `lim (f : Nat → OrdTree)`! -/
+def OrdTree.add (x y : OrdTree) : OrdTree :=
+  match y with
+  | OrdTree.zero => x
+  | OrdTree.succ u => OrdTree.succ (OrdTree.add x u)
+  | OrdTree.lim f => OrdTree.lim (fun n => OrdTree.add x (f n))
+
+/-- Sample a finite approximation at index `k` (evaluates through `lim` closures!). -/
+def OrdTree.sample (t : OrdTree) (k : Nat) : Nat :=
+  match t with
+  | OrdTree.zero => 0
+  | OrdTree.succ u => Nat.succ (OrdTree.sample u k)
+  | OrdTree.lim f => OrdTree.sample (f k) k
+
+def OrdTree.ofNat (n : Nat) : OrdTree :=
+  match n with
+  | 0 => OrdTree.zero
+  | Nat.succ k => OrdTree.succ (OrdTree.ofNat k)
+
+/-- ω = lim (fun n => ofNat n) -/
+def omegaOrd : OrdTree :=
+  OrdTree.lim OrdTree.ofNat
+
+-- Higher-order induction proof over `OrdTree`: `0 + y ~ y`!
+-- Notice in the `lim` branch, OTT `funext` reduces `lim (fun n => ...) ~ lim f`
+-- directly to `∀ n, add zero (f n) ~ f n`, which is literally `ih`!
+theorem OrdTree.zero_add (y : OrdTree) : OrdTree.add OrdTree.zero y ~ y := by
+  induction y
+  refl
+  exact cong OrdTree.succ ih
+  exact ih
+
+-- Evaluate `(ω + 2)` sampled at `k = 5` -> `5 + 2 = 7`!
+#eval OrdTree.sample (OrdTree.add omegaOrd (OrdTree.ofNat 2)) 5
+
+-- ==================== 3. Pure-Library Indexed Vectors (`Vec A n` via Fordism) ====================
+
+def List.length.{u} {A : Type u} (xs : List.{u} A) : Nat :=
+  match xs with
+  | List.nil => 0
+  | List.cons _ tl => Nat.succ (List.length tl)
+
+/-- Indexed vector `Vec A n` encoded purely in library code via `Σ` + `SProp`! -/
+def Vec (A : Type) (n : Nat) : Type :=
+  Σ (xs : List A), List.length xs ~ n
+
+def Vec.nil {A : Type} : Vec A 0 :=
+  ⟨List.nil, refl⟩
+
+def Vec.cons {A : Type} {n : Nat} (x : A) (v : Vec A n) : Vec A (Nat.succ n) :=
+  ⟨List.cons x v.1, v.2⟩
+
+/-- Because the length proof lives in `SProp`, two vectors with the same elements
+    and ANY two length proofs are **definitionally** equal (`refl`)! -/
+theorem Vec.proof_irrel (A : Type) (n : Nat) (xs : List A)
+    (h1 h2 : List.length xs ~ n) :
+    (⟨xs, h1⟩ : Vec A n) ~[Vec A n] (⟨xs, h2⟩ : Vec A n) :=
+  refl
+
+def sampleVec : Vec Nat 2 :=
+  Vec.cons 10 (Vec.cons 32 Vec.nil)
+
+#eval List.length sampleVec.1
+
+-- ==================== 4. Pure-Library Well-Founded Accessibility (`Acc` & `AccT`) ====================
+
+/-- Impredicative `SProp` well-founded accessibility (propositional WF induction in 1 line!). -/
+def Acc.{u} (A : Type u) (R : A → A → SProp) (x : A) : SProp :=
+  ∀ (P : A → SProp), (∀ (y : A), (∀ (z : A), R z y → P z) → P y) → P x
+
+theorem Acc.intro.{u} {A : Type u} {R : A → A → SProp} {x : A}
+    (h : ∀ (y : A), R y x → Acc.{u} A R y) : Acc.{u} A R x :=
+  fun P step => step x (fun y ryx => h y ryx P step)
+
+theorem Acc.ind.{u} {A : Type u} {R : A → A → SProp}
+    (P : A → SProp)
+    (step : ∀ (y : A), (∀ (z : A), R z y → P z) → P y)
+    {x : A} (acc : Acc.{u} A R x) : P x :=
+  acc P step
+
+/-- Computational well-founded accessibility tree `AccT A R x : Type u`
+    encoded purely via `W` + `SProp` (zero indexed inductives in kernel!). -/
+def PredTree.{u} (A : Type u) (R : A → A → SProp) : Type u :=
+  W.{u} A (fun (x : A) => Σ (y : A), R y x)
+
+def PredTree.wf.{u} {A : Type u} {R : A → A → SProp} (t : PredTree.{u} A R) : SProp :=
+  match t with
+  | W.sup a f => ∀ (p : Σ (y : A), R y a), (W.root.{u} (f p) ~[A] p.1) ∧ PredTree.wf (f p)
+
+def AccT.{u} (A : Type u) (R : A → A → SProp) (x : A) : Type u :=
+  Σ (t : PredTree.{u} A R), (W.root.{u} t ~[A] x) ∧ PredTree.wf.{u} t
+
+def AccT.intro.{u} {A : Type u} {R : A → A → SProp} {x : A}
+    (children : ∀ (y : A), R y x → AccT.{u} A R y) : AccT.{u} A R x :=
+  ⟨W.sup.{u} x (fun (p : Σ (y : A), R y x) => (children p.1 p.2).1),
+   ⟨refl, fun p => (children p.1 p.2).2⟩⟩
+
+#check AccT.intro
+#check OrdTree.zero_add

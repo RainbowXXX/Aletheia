@@ -22,6 +22,7 @@ cargo run -- check examples/01_observational_eq.ale
 cargo run -- check examples/02_integers_quotient.ale
 cargo run -- check examples/03_classical_and_sprop.ale
 cargo run -- check examples/04_typeclasses_and_structures.ale
+cargo run -- check examples/05_wtypes_and_wellfounded.ale
 
 # Start interactive REPL
 cargo run -- repl

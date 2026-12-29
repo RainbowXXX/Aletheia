@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use crate::core::{DeclEntry, Environment, InductiveDecl, Term};
+use crate::core::{DeclEntry, Environment, InductiveDecl, RecShape, Term};
 use crate::level::{Level, Sort};
 use crate::nbe::{self, Closure, Val};
 
@@ -823,6 +823,58 @@ pub fn build_quot_resp_type(
     )
 }
 
+/// Validate that `univ_params` has no duplicates and return the allowed set.
+fn check_unique_univ_params(
+    decl_name: &str,
+    univ_params: &[String],
+) -> Result<HashSet<String>, KernelError> {
+    let mut allowed = HashSet::with_capacity(univ_params.len());
+    for p in univ_params {
+        if !allowed.insert(p.clone()) {
+            return Err(KernelError(format!(
+                "duplicate universe parameter `{p}` in `{decl_name}`"
+            )));
+        }
+    }
+    Ok(allowed)
+}
+
+/// Validate that every `Level::Param` in `term` is declared in `allowed`.
+fn check_term_univ_scope(
+    decl_name: &str,
+    allowed: &HashSet<String>,
+    term: &Term,
+) -> Result<(), KernelError> {
+    let mut used = Vec::new();
+    term.collect_level_params(&mut used);
+    for p in used {
+        if !allowed.contains(&p) {
+            return Err(KernelError(format!(
+                "unbound universe parameter `{p}` in `{decl_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate that every `Level::Param` in `sort` is declared in `allowed`.
+fn check_sort_univ_scope(
+    decl_name: &str,
+    allowed: &HashSet<String>,
+    sort: &Sort,
+) -> Result<(), KernelError> {
+    let mut used = Vec::new();
+    sort.collect_params(&mut used);
+    for p in used {
+        if !allowed.contains(&p) {
+            return Err(KernelError(format!(
+                "unbound universe parameter `{p}` in `{decl_name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Verify and register a `def` or `theorem` in the kernel environment.
 #[allow(clippy::too_many_arguments)]
 pub fn add_def(
@@ -834,6 +886,15 @@ pub fn add_def(
     is_theorem: bool,
     marked_noncomputable: bool,
 ) -> Result<(), KernelError> {
+    if genv.get(&name).is_some() {
+        return Err(KernelError(format!(
+            "cannot redefine existing declaration `{name}`"
+        )));
+    }
+    let allowed_univs = check_unique_univ_params(&name, &univ_params)?;
+    check_term_univ_scope(&name, &allowed_univs, &ty)?;
+    check_term_univ_scope(&name, &allowed_univs, &body)?;
+
     let mut ctx = LocalCtx::new();
     let ty_sort = check_type(genv, &mut ctx, &ty)?;
     if is_theorem && !ty_sort.is_sprop() {
@@ -877,6 +938,14 @@ pub fn add_axiom(
     ty: Rc<Term>,
     noncomputable: bool,
 ) -> Result<(), KernelError> {
+    if genv.get(&name).is_some() {
+        return Err(KernelError(format!(
+            "cannot redefine existing declaration `{name}`"
+        )));
+    }
+    let allowed_univs = check_unique_univ_params(&name, &univ_params)?;
+    check_term_univ_scope(&name, &allowed_univs, &ty)?;
+
     let mut ctx = LocalCtx::new();
     let ty_sort = check_type(genv, &mut ctx, &ty)?;
     genv.insert(
@@ -891,11 +960,36 @@ pub fn add_axiom(
     Ok(())
 }
 
-/// Verify strict positivity and register an `inductive` type + its constructors.
+/// Verify strict positivity, universe scoping, and register an `inductive` type + its constructors.
 pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), KernelError> {
+    if genv.get(&ind.name).is_some() {
+        return Err(KernelError(format!(
+            "cannot redefine existing declaration `{}`",
+            ind.name
+        )));
+    }
+    let allowed_univs = check_unique_univ_params(&ind.name, &ind.univ_params)?;
+    check_sort_univ_scope(&ind.name, &allowed_univs, &ind.sort)?;
+
+    // Check constructor name uniqueness & no collision with existing environment
+    let mut seen_ctors = HashSet::new();
+    for ctor in &ind.ctors {
+        if ctor.name == ind.name
+            || !seen_ctors.insert(ctor.name.clone())
+            || genv.get(&ctor.name).is_some()
+        {
+            return Err(KernelError(format!(
+                "duplicate or conflicting constructor name `{}` in inductive `{}`",
+                ctor.name, ind.name
+            )));
+        }
+    }
+
     // 1. Check parameter telescope
     let mut ctx = LocalCtx::new();
     for p in &ind.params {
+        check_term_univ_scope(&ind.name, &allowed_univs, &p.ty)?;
+        check_sort_univ_scope(&ind.name, &allowed_univs, &p.sort)?;
         let s = check_type(genv, &mut ctx, &p.ty)?;
         if !s.leq(&p.sort) {
             return Err(KernelError(format!(
@@ -910,19 +1004,49 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
     // Temporarily insert inductive header so constructor field types can refer to it.
     let ind_rc = Rc::new(ind.clone());
     genv.insert(ind.name.clone(), DeclEntry::Inductive(ind_rc.clone()));
+    let n_params = ind.params.len();
+    let expected_univ_levels: Vec<Rc<Level>> = ind.univ_params.iter().map(Level::param).collect();
 
-    // 2. Check each constructor's field telescope + strict positivity + sort containment
+    // 2. Check each constructor's field telescope + strict positivity + RecShape + sort containment
     for (ci, ctor) in ind.ctors.iter().enumerate() {
         let saved_len = ctx.lvl();
-        for f in &ctor.fields {
-            if !is_strictly_positive(&ind.name, &f.ty) {
+        for (fi, f) in ctor.fields.iter().enumerate() {
+            if let Err(e) = check_term_univ_scope(&ctor.name, &allowed_univs, &f.ty)
+                .and_then(|_| check_sort_univ_scope(&ctor.name, &allowed_univs, &f.sort))
+            {
+                genv.decls.remove(&ind.name);
+                return Err(e);
+            }
+            let expected_rec = match verify_strict_positivity_and_shape(
+                &ind.name,
+                &expected_univ_levels,
+                n_params,
+                fi,
+                &f.ty,
+            ) {
+                Ok(shape) => shape,
+                Err(msg) => {
+                    genv.decls.remove(&ind.name);
+                    return Err(KernelError(format!(
+                        "strict positivity violation in constructor `{}` field `{}`: {msg}",
+                        ctor.name, f.name
+                    )));
+                }
+            };
+            if expected_rec != f.rec_shape {
                 genv.decls.remove(&ind.name);
                 return Err(KernelError(format!(
-                    "strict positivity violation in constructor `{}` field `{}`",
+                    "recursion shape mismatch in constructor `{}` field `{}`",
                     ctor.name, f.name
                 )));
             }
-            let fs = check_type(genv, &mut ctx, &f.ty)?;
+            let fs = match check_type(genv, &mut ctx, &f.ty) {
+                Ok(s) => s,
+                Err(e) => {
+                    genv.decls.remove(&ind.name);
+                    return Err(e);
+                }
+            };
             if !fs.leq(&f.sort) {
                 genv.decls.remove(&ind.name);
                 return Err(KernelError(format!(
@@ -964,26 +1088,75 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
     Ok(())
 }
 
-/// Strict positivity check: `ind_name` cannot appear to the left of an arrow in a constructor field type.
-fn is_strictly_positive(ind_name: &str, term: &Term) -> bool {
-    match term {
-        Term::Pi { dom, cod, .. } => {
-            !mentions_const(ind_name, dom) && is_strictly_positive(ind_name, cod)
+/// Strictly positive occurrence & uniform parameter verification for constructor fields:
+/// - Non-recursive field: `ind_name` does not occur anywhere -> `RecShape::NonRec`.
+/// - Strictly positive recursive field (direct or higher-order W-type):
+///   `Π (z_1 : D_1) ... (z_k : D_k), Ind.{u...} param_0 ... param_{m-1}`
+///   where none of `D_i` mention `ind_name` and parameters match uniformly -> `RecShape::Rec(doms)`.
+pub fn verify_strict_positivity_and_shape(
+    ind_name: &str,
+    expected_levels: &[Rc<Level>],
+    n_params: usize,
+    n_prev_fields: usize,
+    term: &Term,
+) -> Result<RecShape, String> {
+    if !mentions_const(ind_name, term) {
+        return Ok(RecShape::NonRec);
+    }
+    let mut doms: Vec<(String, Sort, Rc<Term>)> = Vec::new();
+    let mut cur = term;
+    while let Term::Pi {
+        name,
+        dom_sort,
+        dom,
+        cod,
+        ..
+    } = cur
+    {
+        if mentions_const(ind_name, dom) {
+            return Err(format!(
+                "negative occurrence of `{ind_name}` in domain of function field"
+            ));
         }
-        _ => {
-            // Either doesn't mention `ind_name` at all, or head is `ind_name` applied to args not mentioning it.
-            if !mentions_const(ind_name, term) {
-                return true;
+        doms.push((name.clone(), dom_sort.clone(), dom.clone()));
+        cur = cod.as_ref();
+    }
+
+    // `cur` must be `Const(ind_name, expected_levels)` applied uniformly to `param_0 .. param_{n_params-1}`
+    let mut args = Vec::new();
+    let mut head = cur;
+    while let Term::App(f, a) = head {
+        args.push(a.as_ref());
+        head = f.as_ref();
+    }
+    args.reverse();
+    match head {
+        Term::Const(n, ls) if n == ind_name => {
+            if ls != expected_levels {
+                return Err(format!(
+                    "non-uniform universe instantiation in recursive occurrence of `{ind_name}`"
+                ));
             }
-            let mut head = term;
-            let mut args = Vec::new();
-            while let Term::App(f, a) = head {
-                args.push(a.as_ref());
-                head = f.as_ref();
+            if args.len() != n_params {
+                return Err(format!(
+                    "expected {n_params} parameter arguments to `{ind_name}`, got {}",
+                    args.len()
+                ));
             }
-            matches!(head, Term::Const(n, _) if n == ind_name)
-                && args.iter().all(|a| !mentions_const(ind_name, a))
+            let k = doms.len();
+            for (p, arg) in args.iter().enumerate() {
+                let expected_ix = k + n_prev_fields + (n_params - 1 - p);
+                if !matches!(arg, Term::Var(ix) if *ix == expected_ix) {
+                    return Err(format!(
+                        "non-uniform parameter #{p} in recursive occurrence of `{ind_name}`"
+                    ));
+                }
+            }
+            Ok(RecShape::Rec(doms))
         }
+        _ => Err(format!(
+            "`{ind_name}` occurs inside a non-strictly-positive or nested type constructor"
+        )),
     }
 }
 

@@ -123,6 +123,19 @@ impl Level {
                 .unwrap_or_else(|| Self::param(name.clone())),
         }
     }
+
+    /// Collect all universe parameter names referenced in this level expression.
+    pub fn collect_params(&self, out: &mut Vec<String>) {
+        match self {
+            Level::Zero => {}
+            Level::Succ(l) => l.collect_params(out),
+            Level::Max(a, b) => {
+                a.collect_params(out);
+                b.collect_params(out);
+            }
+            Level::Param(name) => out.push(name.clone()),
+        }
+    }
 }
 
 impl PartialEq for Level {
@@ -226,6 +239,12 @@ impl Sort {
         match self {
             Sort::SProp => Sort::SProp,
             Sort::Type(u) => Sort::Type(u.subst(env)),
+        }
+    }
+
+    pub fn collect_params(&self, out: &mut Vec<String>) {
+        if let Sort::Type(u) = self {
+            u.collect_params(out);
         }
     }
 }

@@ -1363,10 +1363,16 @@ impl Parser {
                 self.bump();
                 let lvl = match self.peek().kind {
                     TokenKind::Nat(_) => Some(self.parse_level()?),
-                    TokenKind::Ident(_)
-                        if !matches!(self.peek_n(1).kind, TokenKind::Colon | TokenKind::ColonEq) =>
-                    {
-                        Some(self.parse_level()?)
+                    TokenKind::Ident(_) => {
+                        let is_where_field = self
+                            .where_stop
+                            .as_ref()
+                            .is_some_and(|stop| &self.peek_n(1).kind == stop);
+                        if !is_where_field {
+                            Some(self.parse_level()?)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };

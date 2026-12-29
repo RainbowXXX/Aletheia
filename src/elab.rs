@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::core::{CtorDecl, DeclEntry, Environment, FieldDecl, InductiveDecl, ParamDecl, Term};
+use crate::core::{CtorDecl, DeclEntry, Environment, FieldDecl, InductiveDecl, ParamDecl, RecShape, Term};
 use crate::kernel::{self, LocalCtx};
 use crate::level::{Level, Sort};
 use crate::lexer;
@@ -77,12 +77,14 @@ pub struct RecDefInfo {
     pub fn_name: String,
     /// Parameter index of the recursive scrutinee (0-based in `def` params).
     pub rec_param_idx: usize,
+    /// Index of the recursive scrutinee among explicit params only (when implicit args are omitted in self-call).
+    pub rec_explicit_idx: usize,
     /// Total number of `def` params.
     pub total_params: usize,
     /// Remaining param names after `rec_param_idx` (captured in motive).
     pub trailing_param_names: Vec<String>,
-    /// Active recursive variable name -> de Bruijn level of its IH function in `ElabCtx`.
-    pub ih_map: HashMap<String, usize>,
+    /// Active recursive variable name -> `(de Bruijn level of IH in ElabCtx, higher-order arity)`.
+    pub ih_map: HashMap<String, (usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -285,6 +287,7 @@ impl ElabState {
                 let body_term = if let Some(rec_term) = self.try_elab_recursive_def(
                     name,
                     &flat_binders,
+                    &binder_kinds,
                     &ret_ty_term,
                     &ret_sort,
                     body,
@@ -343,19 +346,39 @@ impl ElabState {
                     .insert(name.clone(), DeclEntry::Inductive(Rc::new(temp_ind)));
                 self.binder_infos.insert(name.clone(), param_kinds.clone());
 
+                let expected_univ_levels: Vec<Rc<Level>> =
+                    univ_params.iter().map(Level::param).collect();
                 let mut core_ctors = Vec::new();
                 let mut ctor_binder_infos = Vec::new();
                 for sc in ctors {
                     let saved = ctx.lvl();
                     let (flat_fields, field_kinds) = self.elab_binders(&mut ctx, &sc.binders)?;
                     let mut fields = Vec::new();
-                    for (fname, fsort, fty) in flat_fields {
-                        let is_rec = is_direct_rec_type(name, &fty);
+                    for (fi, (fname, fsort, fty)) in flat_fields.into_iter().enumerate() {
+                        let rec_shape = match kernel::verify_strict_positivity_and_shape(
+                            name,
+                            &expected_univ_levels,
+                            params.len(),
+                            fi,
+                            &fty,
+                        ) {
+                            Ok(shape) => shape,
+                            Err(msg) => {
+                                self.env.decls.remove(name);
+                                return Err(ElabError::new(
+                                    format!(
+                                        "strict positivity violation in constructor `{name}.{}` field `{fname}`: {msg}",
+                                        sc.name
+                                    ),
+                                    sc.span,
+                                ));
+                            }
+                        };
                         fields.push(FieldDecl {
                             name: fname,
                             ty: fty,
                             sort: fsort,
-                            is_rec,
+                            rec_shape,
                         });
                     }
                     while ctx.lvl() > saved {
@@ -424,7 +447,7 @@ impl ElabState {
                         name: sf.name.clone(),
                         ty: fty,
                         sort: fsort,
-                        is_rec: false,
+                        rec_shape: RecShape::NonRec,
                     });
                 }
                 while ctx.lvl() > saved {
@@ -857,10 +880,12 @@ impl ElabState {
     }
 
     /// Compile structurally recursive `def f (p₀..pₖ) : R := match pᵢ with ...` into `Term::IndRec`!
+    #[allow(clippy::too_many_arguments)]
     fn try_elab_recursive_def(
         &mut self,
         fn_name: &str,
         flat_binders: &[(String, Sort, Rc<Term>)],
+        binder_kinds: &[BinderKind],
         ret_ty_term: &Rc<Term>,
         ret_sort: &Sort,
         body: &SExpr,
@@ -963,7 +988,7 @@ impl ElabState {
                 branch_binders.push((var_name.clone(), dom_term));
                 cur_branch_ty = nbe::apply_closure(&self.env, cod, var_val);
 
-                if field.is_rec {
+                if field.rec_shape.is_rec() {
                     let Val::Pi { dom: ih_dom, cod: ih_cod, .. } = cur_branch_ty.as_ref() else {
                         return Err(ElabError::new("internal error in IH type", arm.span));
                     };
@@ -973,7 +998,7 @@ impl ElabState {
                     let ih_val = Val::var(ih_lvl);
                     ctx.push(ih_name.clone(), ih_dom.clone(), BinderKind::Explicit);
                     branch_binders.push((ih_name, ih_dom_term));
-                    ih_map.insert(var_name, ih_lvl);
+                    ih_map.insert(var_name, (ih_lvl, field.rec_shape.arity()));
                     cur_branch_ty = nbe::apply_closure(&self.env, ih_cod, ih_val);
                 }
             }
@@ -991,9 +1016,14 @@ impl ElabState {
                 cur_branch_ty = nbe::apply_closure(&self.env, cod, tv);
             }
 
+            let rec_explicit_idx = binder_kinds[..rec_idx]
+                .iter()
+                .filter(|k| **k == BinderKind::Explicit)
+                .count();
             ctx.rec_info = Some(RecDefInfo {
                 fn_name: fn_name.to_string(),
                 rec_param_idx: rec_idx,
+                rec_explicit_idx,
                 total_params: flat_binders.len(),
                 trailing_param_names: trailing_names.clone(),
                 ih_map,
@@ -1938,28 +1968,51 @@ impl ElabState {
         }
         args.reverse();
 
-        // Check if this is a structural recursive self-call inside a recursive `def`!
-        if let SExpr::Var(head_name, _, span) = cur {
+        // Check if this is a structural recursive self-call inside a recursive `def`
+        // (supports both direct `f k ...` and higher-order `f (g b₁ ... bᵣ) ...` for W-types!).
+        if let SExpr::Var(head_name, _, span) | SExpr::ExplicitVar(head_name, _, span) = cur {
+            let is_explicit_at = matches!(cur, SExpr::ExplicitVar(..));
             if let Some(rec) = ctx.rec_info.clone() {
-                if head_name == &rec.fn_name && args.len() > rec.rec_param_idx {
-                    if let SExpr::Var(arg_var, _, _) = args[rec.rec_param_idx] {
-                        if let Some(&ih_lvl) = rec.ih_map.get(arg_var) {
-                            let ih_ix = ctx.lvl() - 1 - ih_lvl;
-                            let mut term = Term::var(ih_ix);
-                            let mut cur_ty = ctx.types[ih_lvl].clone();
-                            for extra_arg in &args[rec.rec_param_idx + 1..] {
-                                let Val::Pi { dom, cod, .. } = cur_ty.as_ref() else {
-                                    return Err(ElabError::new(
-                                        "too many arguments in recursive call",
-                                        *span,
-                                    ));
-                                };
-                                let at = self.check(ctx, extra_arg, dom)?;
-                                let av = nbe::eval(&self.env, &ctx.vals, &at);
-                                term = Term::app(term, at);
-                                cur_ty = nbe::apply_closure(&self.env, cod, av);
+                if head_name == &rec.fn_name {
+                    let target_pos = if is_explicit_at {
+                        rec.rec_param_idx
+                    } else {
+                        rec.rec_explicit_idx
+                    };
+                    if args.len() > target_pos {
+                        // Unwind `args[target_pos]` into `(var_name, ho_args)`!
+                        let mut ho_args: Vec<&SExpr> = Vec::new();
+                        let mut scrut_cur = args[target_pos];
+                        while let SExpr::App(hf, ha, _) = scrut_cur {
+                            ho_args.push(ha.as_ref());
+                            scrut_cur = hf.as_ref();
+                        }
+                        ho_args.reverse();
+                        if let SExpr::Var(arg_var, _, _) = scrut_cur {
+                            if let Some(&(ih_lvl, rec_arity)) = rec.ih_map.get(arg_var) {
+                                if ho_args.len() == rec_arity {
+                                    let ih_ix = ctx.lvl() - 1 - ih_lvl;
+                                    let mut term = Term::var(ih_ix);
+                                    let mut cur_ty = ctx.types[ih_lvl].clone();
+                                    // First apply higher-order domain arguments `b₁ .. bᵣ`,
+                                    // then apply trailing arguments after `target_pos`!
+                                    for arg_expr in
+                                        ho_args.into_iter().chain(args[target_pos + 1..].iter().copied())
+                                    {
+                                        let Val::Pi { dom, cod, .. } = cur_ty.as_ref() else {
+                                            return Err(ElabError::new(
+                                                "too many arguments in recursive call",
+                                                *span,
+                                            ));
+                                        };
+                                        let at = self.check(ctx, arg_expr, dom)?;
+                                        let av = nbe::eval(&self.env, &ctx.vals, &at);
+                                        term = Term::app(term, at);
+                                        cur_ty = nbe::apply_closure(&self.env, cod, av);
+                                    }
+                                    return Ok((term, cur_ty));
+                                }
                             }
-                            return Ok((term, cur_ty));
                         }
                     }
                 }
@@ -2823,7 +2876,7 @@ impl ElabState {
                 ctx.push(vn.clone(), dom.clone(), BinderKind::Explicit);
                 bbinders.push((vn, dt));
                 cur_bty = nbe::apply_closure(&self.env, cod, vv);
-                if field.is_rec {
+                if field.rec_shape.is_rec() {
                     let Val::Pi { dom: idom, cod: icod, .. } = cur_bty.as_ref() else {
                         return Err(ElabError::new("internal IH branch error", arm.span));
                     };
@@ -2939,14 +2992,6 @@ fn wrap_lam(binders: Vec<(String, Sort, Rc<Term>)>, mut body: Rc<Term>) -> Rc<Te
         body = Term::lam(name, dom, body);
     }
     body
-}
-
-fn is_direct_rec_type(ind_name: &str, ty: &Term) -> bool {
-    let mut head = ty;
-    while let Term::App(f, _) = head {
-        head = f.as_ref();
-    }
-    matches!(head, Term::Const(n, _) if n == ind_name)
 }
 
 fn substitute_prev_fields(
@@ -3102,11 +3147,26 @@ fn contains_hole(val: &Val, hole_base: usize) -> bool {
     match val {
         Val::Neutral(n) => neutral_contains_hole(n, hole_base),
         Val::Pi { dom, .. } => contains_hole(dom, hole_base),
-        Val::Sigma { fst, .. } => contains_hole(fst, hole_base),
+        Val::Sigma { fst, snd, .. } => {
+            contains_hole(fst, hole_base) || closure_contains_hole(snd, hole_base)
+        }
         Val::Ind { params, .. } => params.iter().any(|p| contains_hole(p, hole_base)),
+        Val::Ctor { params, fields, .. } => {
+            params.iter().any(|p| contains_hole(p, hole_base))
+                || fields.iter().any(|f| contains_hole(f, hole_base))
+        }
         Val::Quot { ty, rel, .. } => {
             contains_hole(ty, hole_base) || contains_hole(rel, hole_base)
         }
+        Val::QuotMk { val, .. } => contains_hole(val, hole_base),
+        _ => false,
+    }
+}
+
+fn closure_contains_hole(cl: &Closure, hole_base: usize) -> bool {
+    match cl {
+        Closure::Term(env, _) => env.iter().any(|v| contains_hole(v, hole_base)),
+        Closure::Const(v) => contains_hole(v, hole_base),
         _ => false,
     }
 }
@@ -3170,6 +3230,25 @@ fn subst_holes(
             params: params
                 .iter()
                 .map(|p| subst_holes(genv, p, hole_base, sols))
+                .collect(),
+        }),
+        Val::Ctor {
+            ind_name,
+            ctor_idx,
+            levels,
+            params,
+            fields,
+        } => Rc::new(Val::Ctor {
+            ind_name: ind_name.clone(),
+            ctor_idx: *ctor_idx,
+            levels: levels.clone(),
+            params: params
+                .iter()
+                .map(|p| subst_holes(genv, p, hole_base, sols))
+                .collect(),
+            fields: fields
+                .iter()
+                .map(|f| subst_holes(genv, f, hole_base, sols))
                 .collect(),
         }),
         Val::Pi {
@@ -3297,6 +3376,31 @@ fn unify_holes(
                 }
             }
         }
+        Val::Ctor {
+            ind_name: n1,
+            ctor_idx: c1,
+            params: p1,
+            fields: f1,
+            ..
+        } => {
+            if let Val::Ctor {
+                ind_name: n2,
+                ctor_idx: c2,
+                params: p2,
+                fields: f2,
+                ..
+            } = actual.as_ref()
+            {
+                if n1 == n2 && c1 == c2 && p1.len() == p2.len() && f1.len() == f2.len() {
+                    for (a, b) in p1.iter().zip(p2.iter()) {
+                        unify_holes(genv, a, b, hole_base, sols);
+                    }
+                    for (a, b) in f1.iter().zip(f2.iter()) {
+                        unify_holes(genv, a, b, hole_base, sols);
+                    }
+                }
+            }
+        }
         Val::Pi {
             dom: d1, cod: c1, ..
         } => {
@@ -3309,6 +3413,14 @@ fn unify_holes(
                 let b1 = nbe::apply_closure(genv, c1, probe.clone());
                 let b2 = nbe::apply_closure(genv, c2, probe);
                 unify_holes(genv, &b1, &b2, hole_base, sols);
+            }
+        }
+        Val::Lam { body: b1, .. } => {
+            if let Val::Lam { body: b2, .. } = actual.as_ref() {
+                let probe = Val::var(hole_base + sols.len() + 100);
+                let v1 = nbe::apply_closure(genv, b1, probe.clone());
+                let v2 = nbe::apply_closure(genv, b2, probe);
+                unify_holes(genv, &v1, &v2, hole_base, sols);
             }
         }
         Val::Sigma {
