@@ -165,16 +165,64 @@ example : ∀ {Γ : List Term} {u1 u2 : Level} {A1 R1 E1 A2 R2 E2 : Term} {ms : 
 example : ∀ (Γ : List Term), ¬ FullHasType Γ .ttS .emptyS :=
   Aletheia.Proofs.fullHasType_ttS_not_emptyS
 
--- Module 9: CheckSoundness (Algorithmic Soundness of Executable Check.synth/check/checkType)
+example : ∀ (env : List (String × Level)) {Γ : List Term} {t A : Term},
+    FullHasType Γ t A →
+    FullHasType (Γ.map (Term.substLevels env)) (t.substLevels env) (A.substLevels env) :=
+  @Aletheia.Proofs.fullHasType_substLevels
+
+-- Module 9: CheckSoundness (Algorithmic Soundness + Forged-Context Rejection + Unconditional EmptyS Inversion)
 example : ∀ {genv : Env} {Sub : Term → Term → Prop} (M : NbESemModel genv Sub)
     {f : Nat} {ctx : Check.LocalCtx} {Γ : List Term} {t : Term} {tyV : Val},
     CtxMatches M ctx Γ → Check.synth f genv ctx t = .ok tyV →
     ∃ T, M.reify ctx.lvl tyV T ∧ SpecHasType genv Sub Γ t T :=
   @Aletheia.Proofs.synth_algorithmic_sound
 
+example : ∀ {genv : Env} {Sub : Term → Term → Prop} (M : NbESemModel genv Sub) (Γ : List Term),
+    ¬ CtxMatches M { types := [.sort .sprop], vals := [.unitS] } Γ :=
+  @Aletheia.Proofs.forged_ctx_unitS_rejected
+
+example : ∀ {genv : Env} {Sub : Term → Term → Prop} (M : NbESemModel genv Sub) (Γ : List Term),
+    ¬ CtxMatches M { types := [.sort .sprop], vals := [.emptyS] } Γ :=
+  @Aletheia.Proofs.forged_ctx_emptyS_rejected
+
+example : ∀ {f : Nat} {genv : Env} {lvl : Lvl} {vt : List Val} {v1 : Val},
+    NbE.convSubtype f genv lvl vt v1 .emptyS = .ok true → v1 = .emptyS :=
+  @Aletheia.Proofs.convSubtype_to_emptyS_inv
+
+example : ∀ {f : Nat} {genv : Env} {ctx : Check.LocalCtx} {t : Term},
+    Check.check (f + 1) genv ctx t .emptyS = .ok () → Check.synth f genv ctx t = .ok .emptyS :=
+  @Aletheia.Proofs.check_emptyS_implies_synth_emptyS
+
 -- Module 10: OTTConsistency (Tagged Dybjer–Setzer Tarski–OTT Model)
 example : ¬ Nonempty (OTTModel.SynPf [] .emptyS) :=
   OTTModel.ott_core_logical_consistency
+
+-- Module 11: ExecutableConsistency (UNCONDITIONAL, ZERO-ASSUMPTION Consistency Directly on Executable Check/NbE)
+example : ∀ f : Nat, ExecModel.NbESoundAt f :=
+  ExecModel.nbe_sound
+
+example : ∀ f : Nat, ExecModel.QuoteSoundAt f :=
+  ExecModel.quote_sound
+
+example : ∀ (fuel : Nat) (t : Term),
+    ExecModel.CoreExecTerm t →
+    Check.check fuel Env.empty Check.LocalCtx.empty t .emptyS ≠ .ok () :=
+  ExecModel.executable_consistency_core
+
+-- Module 12: TermConsistency (UNCONDITIONAL, ZERO-ASSUMPTION Consistency Directly on Aletheia.Term / SmallFullHasType / SmallDeclHasType)
+example : ∀ {Γ : List Term} {t A : Term},
+    TermModel.SmallFullHasType Γ t A → FullHasType Γ t A :=
+  @TermModel.fullHasType_of_small
+
+example : ∀ {Γ : List Term} {t A : Term},
+    TermModel.SmallDeclHasType Γ t A → DeclHasType Γ t A :=
+  @TermModel.declHasType_of_small
+
+example : ∀ t : Term, ¬ TermModel.SmallFullHasType [] t .emptyS :=
+  TermModel.smallFullHasType_logical_consistency
+
+example : ∀ t : Term, ¬ TermModel.SmallDeclHasType [] t .emptyS :=
+  TermModel.smallDeclHasType_logical_consistency
 
 -- ==================== 2. Axiom Footprint Printouts ====================
 
@@ -205,14 +253,33 @@ example : ¬ Nonempty (OTTModel.SynPf [] .emptyS) :=
 #print axioms Aletheia.Proofs.declHasType_weaken
 #print axioms Aletheia.Proofs.declHasType_subst
 #print axioms Aletheia.Proofs.fullHasType_subst
+#print axioms Aletheia.Proofs.fullHasType_substLevels
 #print axioms Aletheia.Proofs.fullHasType_betaPi_sr
 #print axioms Aletheia.Proofs.fullHasType_betaFst_sr
 #print axioms Aletheia.Proofs.fullHasType_betaSnd_sr
 #print axioms Aletheia.Proofs.fullHasType_betaQuotRec_sr
 #print axioms Aletheia.Proofs.fullHasType_ttS_not_emptyS
+#print axioms Aletheia.Proofs.forged_ctx_unitS_rejected
+#print axioms Aletheia.Proofs.forged_ctx_emptyS_rejected
+#print axioms Aletheia.Proofs.convSubtype_to_emptyS_inv
+#print axioms Aletheia.Proofs.check_emptyS_implies_synth_emptyS
+#print axioms Aletheia.Proofs.checkIndRecParams_reify
 #print axioms Aletheia.Proofs.synth_algorithmic_sound
 #print axioms Aletheia.Proofs.OTTModel.obsEq0_carrier_eq
 #print axioms Aletheia.Proofs.OTTModel.ott_quot_effective
 #print axioms Aletheia.Proofs.OTTModel.ott_core_logical_consistency
+#print axioms Aletheia.Proofs.ExecModel.nbe_sound
+#print axioms Aletheia.Proofs.ExecModel.quote_sound
+#print axioms Aletheia.Proofs.ExecModel.synth_sound
+#print axioms Aletheia.Proofs.ExecModel.executable_consistency_core
+#print axioms Aletheia.Proofs.TermModel.fullHasType_of_small
+#print axioms Aletheia.Proofs.TermModel.declHasType_of_small
+#print axioms Aletheia.Proofs.TermModel.smallFullHasType_of_smallDecl
+#print axioms Aletheia.Proofs.TermModel.parRed_sound
+#print axioms Aletheia.Proofs.TermModel.parConv_ty_sound
+#print axioms Aletheia.Proofs.TermModel.subConv_sound
+#print axioms Aletheia.Proofs.TermModel.smallFullHasType_sound
+#print axioms Aletheia.Proofs.TermModel.smallFullHasType_logical_consistency
+#print axioms Aletheia.Proofs.TermModel.smallDeclHasType_logical_consistency
 
 end Aletheia.Proofs.Audit

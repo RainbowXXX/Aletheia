@@ -22,16 +22,16 @@ Directly over `Aletheia.Term`, `Aletheia.Level`, and `Aletheia.USort`:
 
 -- ==================== Helper Lemmas for `Term.substLevels` ====================
 
-private theorem mapSort_subst_eq (env : List (String × Level)) (s : USort) :
+theorem mapSort_subst_eq (env : List (String × Level)) (s : USort) :
     Term.mapSort (Level.subst env) s = s.subst env := by
   cases s <;> rfl
 
-private theorem mapSort_id_eq (s : USort) : Term.mapSort id s = s := by
+theorem mapSort_id_eq (s : USort) : Term.mapSort id s = s := by
   cases s <;> rfl
 
 mutual
 
-private theorem mapTerm_level_depth_indep (fl : Level → Level) (d1 d2 : Nat) :
+theorem mapTerm_level_depth_indep (fl : Level → Level) (d1 d2 : Nat) :
     ∀ (t : Term),
       Term.mapTerm (fun i _ => .var i) fl d1 t = Term.mapTerm (fun i _ => .var i) fl d2 t
   | .var _ => rfl
@@ -89,7 +89,7 @@ private theorem mapTerm_level_depth_indep (fl : Level → Level) (d1 d2 : Nat) :
       mapTerm_level_depth_indep fl d1 d2 m, mapTermList_level_depth_indep fl d1 d2 bs,
       mapTerm_level_depth_indep fl d1 d2 sc]
 
-private theorem mapTermList_level_depth_indep (fl : Level → Level) (d1 d2 : Nat) :
+theorem mapTermList_level_depth_indep (fl : Level → Level) (d1 d2 : Nat) :
     ∀ (ts : List Term),
       Term.mapTermList (fun i _ => .var i) fl d1 ts = Term.mapTermList (fun i _ => .var i) fl d2 ts
   | [] => rfl
@@ -400,12 +400,12 @@ inductive DeclHasType : List Term → Term → Term → Prop where
 
 -- ==================== Main Metatheorems: Universe Substitution ====================
 
-private theorem substLevels_nonempty_eq (env : List (String × Level)) (hne : env.isEmpty = false)
+theorem substLevels_nonempty_eq (env : List (String × Level)) (hne : env.isEmpty = false)
     (t : Term) :
     t.substLevels env = Term.mapTerm (fun i _ => .var i) (Level.subst env) 0 t := by
   simp [Term.substLevels, hne]
 
-private theorem substLevels_andS (env : List (String × Level)) (a b : Term) :
+theorem substLevels_andS (env : List (String × Level)) (a b : Term) :
     (Term.andS a b).substLevels env = Term.andS (a.substLevels env) (b.substLevels env) := by
   by_cases hemp : env.isEmpty = true
   · simp [Term.substLevels, hemp]

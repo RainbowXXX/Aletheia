@@ -813,7 +813,7 @@ theorem nbe_fuel_mono : ∀ (f1 : Nat) {f2 : Nat}, f1 ≤ f2 → NbEMonoAt f1 f2
           cases v2 with
           | quot l2 t2 r2 _ =>
             refine ite_mono h (fun _ h1 => h1) fun _ h1 => ?_
-            exact bind_ok_mono h1 (hConvVal genv lvl vt t1 t2 ac) fun _ _ h2 =>
+            exact bind_ok_mono h1 (hConvVal genv lvl vt t1 t2 false) fun _ _ h2 =>
               ite_mono h2 (fun _ h3 => h3) fun _ h3 =>
                 hConvVal genv lvl vt r1 r2 false b h3
           | lam n dom b2 => exact hLamL _ n dom b2 h

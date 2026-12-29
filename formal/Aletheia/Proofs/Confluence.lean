@@ -902,6 +902,9 @@ inductive ParRed : Term → Term → Prop where
   | quotMk {u : Level} {t t' r r' e e' v v' : Term} :
       ParRed t t' → ParRed r r' → ParRed e e' → ParRed v v' →
       ParRed (.quotMk u t r e v) (.quotMk u t' r' e' v')
+  | quotMkErase {u : Level} {t t' r r' e v v' : Term} :
+      ParRed t t' → ParRed r r' → ParRed v v' →
+      ParRed (.quotMk u t r e v) (.quotMk .zero t' r' .ttS v')
   | quotRec {u : Level} {t t' r r' e e' : Term} {ms : USort} {m m' o o' rp rp' sc sc' : Term} :
       ParRed t t' → ParRed r r' → ParRed e e' → ParRed m m' →
       ParRed o o' → ParRed rp rp' → ParRed sc sc' →
@@ -984,7 +987,7 @@ theorem parRed_ren {t u : Term} (h : ParRed t u) : ∀ (ρ : Nat → Nat), ParRe
   refine ParRed.rec
     (motive_1 := fun t u _ => ∀ ρ, ParRed (renTerm ρ t) (renTerm ρ u))
     (motive_2 := fun ts us _ => ∀ ρ, ParRedList (ts.map (renTerm ρ)) (us.map (renTerm ρ)))
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
+    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
   · intro i ρ; exact .var (ρ i)
   · intro n ls ρ; rw [renTerm_const]; exact .const n ls
   · intro s ρ; rw [renTerm_sort]; exact .sort s
@@ -1025,6 +1028,8 @@ theorem parRed_ren {t u : Term} (h : ParRed t u) : ∀ (ρ : Nat → Nat), ParRe
   · intro _ _ _ _ _ _ _ _ _ _ iht ihr ihe ρ; rw [renTerm_quot, renTerm_quot]; exact .quot (iht ρ) (ihr ρ) (ihe ρ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr ihe ihv ρ
     rw [renTerm_quotMk, renTerm_quotMk]; exact .quotMk (iht ρ) (ihr ρ) (ihe ρ) (ihv ρ)
+  · intro _ _ _ _ _ _ _ _ _ _ _ iht ihr ihv ρ
+    rw [renTerm_quotMk, renTerm_quotMk, renTerm_ttS]; exact .quotMkErase (iht ρ) (ihr ρ) (ihv ρ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr ihe ihm iho ihrp ihsc ρ
     rw [renTerm_quotRec, renTerm_quotRec]; exact .quotRec (iht ρ) (ihr ρ) (ihe ρ) (ihm ρ) (iho ρ) (ihrp ρ) (ihsc ρ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ iho ihx ρ
@@ -1052,7 +1057,7 @@ theorem parRed_subTerm {t u : Term} (h : ParRed t u) :
   refine ParRed.rec
     (motive_1 := fun t u _ => ∀ {σ1 σ2}, (∀ i, ParRed (σ1 i) (σ2 i)) → ParRed (subTerm σ1 t) (subTerm σ2 u))
     (motive_2 := fun ts us _ => ∀ {σ1 σ2}, (∀ i, ParRed (σ1 i) (σ2 i)) → ParRedList (ts.map (subTerm σ1)) (us.map (subTerm σ2)))
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
+    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
   · intro i _ _ hσ; exact hσ i
   · intro n ls _ _ _; rw [subTerm_const, subTerm_const]; exact .const n ls
   · intro s _ _ _; rw [subTerm_sort, subTerm_sort]; exact .sort s
@@ -1098,6 +1103,8 @@ theorem parRed_subTerm {t u : Term} (h : ParRed t u) :
   · intro _ _ _ _ _ _ _ _ _ _ iht ihr ihe _ _ hσ; rw [subTerm_quot, subTerm_quot]; exact .quot (iht hσ) (ihr hσ) (ihe hσ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr ihe ihv _ _ hσ
     rw [subTerm_quotMk, subTerm_quotMk]; exact .quotMk (iht hσ) (ihr hσ) (ihe hσ) (ihv hσ)
+  · intro _ _ _ _ _ _ _ _ _ _ _ iht ihr ihv _ _ hσ
+    rw [subTerm_quotMk, subTerm_quotMk, subTerm_ttS]; exact .quotMkErase (iht hσ) (ihr hσ) (ihv hσ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr ihe ihm iho ihrp ihsc _ _ hσ
     rw [subTerm_quotRec, subTerm_quotRec]; exact .quotRec (iht hσ) (ihr hσ) (ihe hσ) (ihm hσ) (iho hσ) (ihrp hσ) (ihsc hσ)
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ iho ihx _ _ hσ
@@ -1169,7 +1176,7 @@ def takahashi : Term → Term
   | .cast u f t e v => .cast u (takahashi f) (takahashi t) (takahashi e) (takahashi v)
   | .castRefl u t e v => .castRefl u (takahashi t) (takahashi e) (takahashi v)
   | .quot u t r e => .quot u (takahashi t) (takahashi r) (takahashi e)
-  | .quotMk u t r e v => .quotMk u (takahashi t) (takahashi r) (takahashi e) (takahashi v)
+  | .quotMk _ t r _ v => .quotMk .zero (takahashi t) (takahashi r) .ttS (takahashi v)
   | .quotRec _ _ _ _ _ _ o _ (.quotMk _ _ _ _ x) => .app (takahashi o) (takahashi x)
   | .quotRec u t r e ms m o rp sc =>
       .quotRec u (takahashi t) (takahashi r) (takahashi e) ms
@@ -1203,16 +1210,17 @@ private theorem parRed_quot_inv {u : Level} {t r e w : Term} (h : ParRed (.quot 
   | quot ht hr he => exact ⟨_, _, _, rfl, ht, hr, he⟩
 
 private theorem parRed_quotMk_inv {u : Level} {t r e v w : Term} (h : ParRed (.quotMk u t r e v) w) :
-    ∃ t' r' e' v', w = .quotMk u t' r' e' v' ∧ ParRed t t' ∧ ParRed r r' ∧ ParRed e e' ∧ ParRed v v' := by
+    ∃ u' t' r' e' v', w = .quotMk u' t' r' e' v' ∧ ParRed t t' ∧ ParRed r r' ∧ ParRed v v' := by
   cases h with
-  | quotMk ht hr he hv => exact ⟨_, _, _, _, rfl, ht, hr, he, hv⟩
+  | quotMk ht hr _ hv => exact ⟨_, _, _, _, _, rfl, ht, hr, hv⟩
+  | quotMkErase ht hr hv => exact ⟨_, _, _, _, _, rfl, ht, hr, hv⟩
 
 /-- **Takahashi Triangle Property**: every parallel step `t ⇒ u` can be completed to `u ⇒ takahashi t`! -/
 theorem parRed_takahashi {t u : Term} (h : ParRed t u) : ParRed u (takahashi t) := by
   refine ParRed.rec
     (motive_1 := fun t u _ => ParRed u (takahashi t))
     (motive_2 := fun ts us _ => ParRedList us (takahashiList ts))
-    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
+    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
   -- var, const, sort
   · intro i; exact .var i
   · intro n ls; exact .const n ls
@@ -1295,17 +1303,21 @@ theorem parRed_takahashi {t u : Term} (h : ParRed t u) : ParRed u (takahashi t) 
         rcases parRed_quot_inv hty with ⟨qty', qrel', qeqv', rfl, _, _, _⟩
         cases l with
         | quotMk l2 t1 r1 e1 a =>
-          rcases parRed_quotMk_inv hl with ⟨t1', r1', e1', a', rfl, _, _, _, _⟩
+          rcases parRed_quotMk_inv hl with ⟨u1', t1', r1', e1', a', rfl, _, _, _⟩
           cases r with
           | quotMk l3 t2 r2 e2 b =>
-            rcases parRed_quotMk_inv hr with ⟨t2', r2', e2', b', rfl, _, _, _, _⟩
+            rcases parRed_quotMk_inv hr with ⟨u2', t2', r2', e2', b', rfl, _, _, _⟩
             cases ihty with
             | quot _ ihrel _ =>
-              cases ihl with
-              | quotMk _ _ _ iha =>
+              have iha : ParRed a' (takahashi a) := by
+                cases ihl with
+                | quotMk _ _ _ h => exact h
+                | quotMkErase _ _ h => exact h
+              have ihb : ParRed b' (takahashi b) := by
                 cases ihr with
-                | quotMk _ _ _ ihb =>
-                  exact .obsEqQuotMk ihrel iha ihb
+                | quotMk _ _ _ h => exact h
+                | quotMkErase _ _ h => exact h
+              exact .obsEqQuotMk ihrel iha ihb
           | _ => exact .obsEq ihty ihl ihr
         | _ => exact .obsEq ihty ihl ihr
       | _ => exact .obsEq ihty ihl ihr
@@ -1348,17 +1360,21 @@ theorem parRed_takahashi {t u : Term} (h : ParRed t u) : ParRed u (takahashi t) 
   · intro u s1 s2 e v v' heqv _ ihv
     simp only [takahashi, heqv, ↓reduceIte]
     exact ihv
-  -- castRefl, quot, quotMk
+  -- castRefl, quot, quotMk, quotMkErase
   · intro _ _ _ _ _ _ _ _ _ _ iht ihe ihv; exact .castRefl iht ihe ihv
   · intro _ _ _ _ _ _ _ _ _ _ iht ihr ihe; exact .quot iht ihr ihe
-  · intro _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr ihe ihv; exact .quotMk iht ihr ihe ihv
+  · intro _ _ _ _ _ _ _ _ _ _ _ _ _ iht ihr _ ihv; exact .quotMkErase iht ihr ihv
+  · intro _ _ _ _ _ _ _ _ _ _ _ iht ihr ihv; exact .quotMkErase iht ihr ihv
   -- quotRec (check if scrut is quotMk!)
   · intro u t t' r r' e e' ms m m' o o' rp rp' sc sc' _ _ _ _ _ _ hsc iht ihr ihe ihm iho ihrp ihsc
     cases sc with
     | quotMk l2 t1 r1 e1 x =>
-      rcases parRed_quotMk_inv hsc with ⟨t1', r1', e1', x', rfl, _, _, _, _⟩
-      cases ihsc with
-      | quotMk _ _ _ ihx => exact .betaQuotRec iho ihx
+      rcases parRed_quotMk_inv hsc with ⟨u1', t1', r1', e1', x', rfl, _, _, _⟩
+      have ihx : ParRed x' (takahashi x) := by
+        cases ihsc with
+        | quotMk _ _ _ h => exact h
+        | quotMkErase _ _ h => exact h
+      exact .betaQuotRec iho ihx
     | _ => exact .quotRec iht ihr ihe ihm iho ihrp ihsc
   -- betaQuotRec
   · intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ iho ihx
@@ -1593,9 +1609,28 @@ theorem parConv_quot_neq_emptyS {u t r e} : ¬ ParConv (.quot u t r e) .emptyS :
   rcases parRedStar_quot h1 with ⟨_, _, _, ew, _, _, _⟩
   rw [parRedStar_emptyS h2] at ew; cases ew
 
+theorem parConv_quot_neq_sort {u t r e s} : ¬ ParConv (.quot u t r e) (.sort s) := by
+  intro h; rcases parConv_joinable h with ⟨w, h1, h2⟩
+  rcases parRedStar_quot h1 with ⟨_, _, _, ew, _, _, _⟩
+  rw [parRedStar_sort h2] at ew; cases ew
+
+theorem parConv_quot_neq_pi {u t r e n ds cs d c} : ¬ ParConv (.quot u t r e) (.pi n ds cs d c) := by
+  intro h; rcases parConv_joinable h with ⟨w, h1, h2⟩
+  rcases parRedStar_quot h1 with ⟨_, _, _, ew1, _, _, _⟩
+  rcases parRedStar_pi h2 with ⟨_, _, ew2, _, _⟩
+  rw [ew1] at ew2; cases ew2
+
+theorem parConv_quot_neq_sigma {u t r e n fs ss a b} : ¬ ParConv (.quot u t r e) (.sigma n fs ss a b) := by
+  intro h; rcases parConv_joinable h with ⟨w, h1, h2⟩
+  rcases parRedStar_quot h1 with ⟨_, _, _, ew1, _, _, _⟩
+  rcases parRedStar_sigma h2 with ⟨_, _, ew2, _, _⟩
+  rw [ew1] at ew2; cases ew2
+
 -- ==================== 4. Cumulative Conversion `SubConv` & Soundness of `DeclSub` ====================
 
-/-- Canonical syntactic cumulativity built on confluent `ParConv` (Siles–Herbelin / MetaCoq style). -/
+/-- Canonical syntactic cumulativity built on confluent `ParConv` (Siles–Herbelin / MetaCoq style),
+    matching Rust `src/nbe.rs` and Lean `NbE.lean` 1-to-1 (including cumulative `Quot` with
+    covariant level `l1.leq l2` and invariant base type & relation!). -/
 inductive SubConv : Term → Term → Prop where
   | conv {A B : Term} : ParConv A B → SubConv A B
   | sort {A B : Term} {s1 s2 : USort} :
@@ -1608,6 +1643,9 @@ inductive SubConv : Term → Term → Prop where
       ParConv A (.sigma n fs1 ss1 a1 b1) → ParConv B (.sigma n fs2 ss2 a2 b2) →
       fs1.isSProp = fs2.isSProp → ss1.isSProp = ss2.isSProp →
       SubConv a1 a2 → SubConv b1 b2 → SubConv A B
+  | quot {A B : Term} {l1 l2 : Level} {t1 t2 r1 r2 e1 e2 : Term} :
+      ParConv A (.quot l1 t1 r1 e1) → ParConv B (.quot l2 t2 r2 e2) →
+      l1.leq l2 = true → ParConv t1 t2 → ParConv r1 r2 → SubConv A B
 
 theorem subConv_conv_left {A A' B : Term} (hA : ParConv A A') (h : SubConv A' B) : SubConv A B := by
   cases h with
@@ -1615,6 +1653,7 @@ theorem subConv_conv_left {A A' B : Term} (hA : ParConv A A') (h : SubConv A' B)
   | sort h1 h2 hle => exact .sort (.trans hA h1) h2 hle
   | pi h1 h2 hds hcs hd1 hd2 hc => exact .pi (.trans hA h1) h2 hds hcs hd1 hd2 hc
   | sigma h1 h2 hfs hss ha hb => exact .sigma (.trans hA h1) h2 hfs hss ha hb
+  | quot h1 h2 hle ht hr => exact .quot (.trans hA h1) h2 hle ht hr
 
 theorem subConv_conv_right {A B B' : Term} (h : SubConv A B) (hB : ParConv B B') : SubConv A B' := by
   cases h with
@@ -1622,6 +1661,7 @@ theorem subConv_conv_right {A B B' : Term} (h : SubConv A B) (hB : ParConv B B')
   | sort h1 h2 hle => exact .sort h1 (.trans (.symm hB) h2) hle
   | pi h1 h2 hds hcs hd1 hd2 hc => exact .pi h1 (.trans (.symm hB) h2) hds hcs hd1 hd2 hc
   | sigma h1 h2 hfs hss ha hb => exact .sigma h1 (.trans (.symm hB) h2) hfs hss ha hb
+  | quot h1 h2 hle ht hr => exact .quot h1 (.trans (.symm hB) h2) hle ht hr
 
 private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
     (∀ {C}, SubConv B C → SubConv A C) ∧ (∀ {X}, SubConv X A → SubConv X B) := by
@@ -1639,6 +1679,7 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
         exact .sort hA hC (USort.leq_trans hle1 hle2)
       | pi hB2 _ _ _ _ _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_sort_neq_pi
       | sigma hB2 _ _ _ _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_sort_neq_sigma
+      | quot hB2 _ _ _ _ => exact absurd (.symm (.trans (.symm hB1) hB2)) parConv_quot_neq_sort
     · intro X h0
       cases h0 with
       | conv hXA => exact .sort (.trans hXA hA) hB1 hle1
@@ -1648,6 +1689,7 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
         exact .sort hX hB1 (USort.leq_trans hle0 hle1)
       | pi _ hA0 _ _ _ _ _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_sort_neq_pi
       | sigma _ hA0 _ _ _ _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_sort_neq_sigma
+      | quot _ hA0 _ _ _ => exact absurd (.trans (.symm hA0) hA) parConv_quot_neq_sort
   | pi hA hB1 hds1 hcs1 hd12 hd21 hc12 ihd12 ihd21 ihc12 =>
     constructor
     · intro C h2
@@ -1662,6 +1704,7 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
           (ihd21.2 (subConv_conv_right hd32 (.symm hdm)))
           (ihc12.1 (subConv_conv_left hcm hc23))
       | sigma hB2 _ _ _ _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_pi_neq_sigma
+      | quot hB2 _ _ _ _ => exact absurd (.symm (.trans (.symm hB1) hB2)) parConv_quot_neq_pi
     · intro X h0
       cases h0 with
       | conv hXA => exact .pi (.trans hXA hA) hB1 hds1 hcs1 hd12 hd21 hc12
@@ -1674,6 +1717,7 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
           (ihd21.1 (subConv_conv_left (.symm hdm) hd10))
           (ihc12.2 (subConv_conv_right hc01 hcm))
       | sigma _ hA0 _ _ _ _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_pi_neq_sigma
+      | quot _ hA0 _ _ _ => exact absurd (.trans (.symm hA0) hA) parConv_quot_neq_pi
   | sigma hA hB1 hfs1 hss1 ha12 hb12 iha ihb =>
     constructor
     · intro C h2
@@ -1687,6 +1731,7 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
         exact .sigma hA hC (hfs1.trans hfs2) (hss1.trans hss2)
           (iha.1 (subConv_conv_left ham ha23))
           (ihb.1 (subConv_conv_left hbm hb23))
+      | quot hB2 _ _ _ _ => exact absurd (.symm (.trans (.symm hB1) hB2)) parConv_quot_neq_sigma
     · intro X h0
       cases h0 with
       | conv hXA => exact .sigma (.trans hXA hA) hB1 hfs1 hss1 ha12 hb12
@@ -1698,6 +1743,29 @@ private theorem subConv_trans_both {A B : Term} (h1 : SubConv A B) :
         exact .sigma hX hB1 (hfs0.trans hfs1) (hss0.trans hss1)
           (iha.2 (subConv_conv_right ha01 ham))
           (ihb.2 (subConv_conv_right hb01 hbm))
+      | quot _ hA0 _ _ _ => exact absurd (.trans (.symm hA0) hA) parConv_quot_neq_sigma
+  | quot hA hB1 hle1 ht1 hr1 =>
+    constructor
+    · intro C h2
+      cases h2 with
+      | conv hBC => exact .quot hA (.trans (.symm hBC) hB1) hle1 ht1 hr1
+      | sort hB2 _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_quot_neq_sort
+      | pi hB2 _ _ _ _ _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_quot_neq_pi
+      | sigma hB2 _ _ _ _ _ => exact absurd (.trans (.symm hB1) hB2) parConv_quot_neq_sigma
+      | quot hB2 hC hle2 ht2 hr2 =>
+        rcases parConv_quot_inj (.trans (.symm hB1) hB2) with ⟨hl, htm, hrm, _⟩
+        subst hl
+        exact .quot hA hC (Level.leq_trans hle1 hle2) (.trans ht1 (.trans htm ht2)) (.trans hr1 (.trans hrm hr2))
+    · intro X h0
+      cases h0 with
+      | conv hXA => exact .quot (.trans hXA hA) hB1 hle1 ht1 hr1
+      | sort _ hA0 _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_quot_neq_sort
+      | pi _ hA0 _ _ _ _ _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_quot_neq_pi
+      | sigma _ hA0 _ _ _ _ => exact absurd (.symm (.trans (.symm hA0) hA)) parConv_quot_neq_sigma
+      | quot hX hA0 hle0 ht0 hr0 =>
+        rcases parConv_quot_inj (.trans (.symm hA0) hA) with ⟨hl, htm, hrm, _⟩
+        subst hl
+        exact .quot hX hB1 (Level.leq_trans hle0 hle1) (.trans ht0 (.trans htm ht1)) (.trans hr0 (.trans hrm hr1))
 
 /-- **Transitivity of `SubConv`**, proved via Church–Rosser injectivity & disjointness! -/
 theorem subConv_trans {A B C : Term} (h1 : SubConv A B) (h2 : SubConv B C) : SubConv A C :=
@@ -1747,6 +1815,7 @@ theorem declSub_unitS_neq_emptyS : ¬ DeclSub .unitS .emptyS := by
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma _ h2 _ _ _ _ => exact parConv_sigma_neq_emptyS (.symm h2)
+  | quot _ h2 _ _ _ => exact parConv_quot_neq_emptyS (.symm h2)
 
 /-- **THEOREM (Cumulativity Soundness on Sorts)**:
     `DeclSub (.sort s1) (.sort s2)` implies `s1.leq s2 = true`! -/
@@ -1764,6 +1833,7 @@ theorem declSub_sort_leq {s1 s2 : USort} (h : DeclSub (.sort s1) (.sort s2)) :
     exact hle
   | pi h1 _ _ _ _ _ _ => exact absurd h1 parConv_sort_neq_pi
   | sigma h1 _ _ _ _ _ => exact absurd h1 parConv_sort_neq_sigma
+  | quot h1 _ _ _ _ => exact absurd (.symm h1) parConv_quot_neq_sort
 
 /-- **THEOREM (SProp / Type Isolation in `DeclSub`)**:
     `SProp` is NEVER convertible to or a subtype/supertype of `Type u`! -/
@@ -1795,6 +1865,7 @@ theorem declSub_pi_inj {n1 n2 : String} {ds1 ds2 cs1 cs2 : USort} {d1 d2 c1 c2 :
       subConv_conv_right (subConv_conv_left hd2 hd21) (.symm hd1),
       subConv_conv_right (subConv_conv_left hc1 hc12) (.symm hc2)⟩
   | sigma h1 _ _ _ _ _ => exact absurd h1 parConv_pi_neq_sigma
+  | quot h1 _ _ _ _ => exact absurd (.symm h1) parConv_quot_neq_pi
 
 /-- **THEOREM (Sigma Injectivity under Cumulativity)**:
     `DeclSub (.sigma n1 fs1 ss1 a1 b1) (.sigma n2 fs2 ss2 a2 b2)` implies matching binder/sprop flags
@@ -1816,6 +1887,7 @@ theorem declSub_sigma_inj {n1 n2 : String} {fs1 fs2 ss1 ss2 : USort} {a1 a2 b1 b
     exact ⟨rfl, hfs, hss,
       subConv_conv_right (subConv_conv_left ha1 ha12) (.symm ha2),
       subConv_conv_right (subConv_conv_left hb1 hb12) (.symm hb2)⟩
+  | quot h1 _ _ _ _ => exact absurd (.symm h1) parConv_quot_neq_sigma
 
 theorem declSub_pi_neq_sigma {n1 ds cs d c n2 fs ss a b} :
     ¬ DeclSub (.pi n1 ds cs d c) (.sigma n2 fs ss a b) := by
@@ -1825,6 +1897,7 @@ theorem declSub_pi_neq_sigma {n1 ds cs d c n2 fs ss a b} :
   | sort h1 _ _ => exact parConv_sort_neq_pi (.symm h1)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_sigma (.symm h2)
   | sigma h1 _ _ _ _ _ => exact parConv_pi_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_pi (.symm h1)
 
 theorem declSub_pi_neq_sort {n ds cs d c s} :
     ¬ DeclSub (.pi n ds cs d c) (.sort s) := by
@@ -1834,6 +1907,7 @@ theorem declSub_pi_neq_sort {n ds cs d c s} :
   | sort h1 _ _ => exact parConv_sort_neq_pi (.symm h1)
   | pi _ h2 _ _ _ _ _ => exact parConv_sort_neq_pi h2
   | sigma h1 _ _ _ _ _ => exact parConv_pi_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_pi (.symm h1)
 
 theorem declSub_sort_neq_emptyS {s} : ¬ DeclSub (.sort s) .emptyS := by
   intro h
@@ -1842,6 +1916,7 @@ theorem declSub_sort_neq_emptyS {s} : ¬ DeclSub (.sort s) .emptyS := by
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi h1 _ _ _ _ _ _ => exact parConv_sort_neq_pi h1
   | sigma h1 _ _ _ _ _ => exact parConv_sort_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_sort (.symm h1)
 
 theorem declSub_pi_neq_emptyS {n ds cs d c} : ¬ DeclSub (.pi n ds cs d c) .emptyS := by
   intro h
@@ -1850,5 +1925,6 @@ theorem declSub_pi_neq_emptyS {n ds cs d c} : ¬ DeclSub (.pi n ds cs d c) .empt
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma h1 _ _ _ _ _ => exact parConv_pi_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_pi (.symm h1)
 
 end Aletheia.Proofs

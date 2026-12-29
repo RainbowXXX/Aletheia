@@ -77,6 +77,10 @@ theorem subConv_ren {A B : Term} (ρ : Nat → Nat) (h : SubConv A B) :
     have h1' := parConv_ren ρ h1; rw [renTerm_sigma] at h1'
     have h2' := parConv_ren ρ h2; rw [renTerm_sigma] at h2'
     exact .sigma h1' h2' hfs hss (iha ρ) (ihb (upRen ρ))
+  | quot h1 h2 hle ht hr =>
+    have h1' := parConv_ren ρ h1; rw [renTerm_quot] at h1'
+    have h2' := parConv_ren ρ h2; rw [renTerm_quot] at h2'
+    exact .quot h1' h2' hle (parConv_ren ρ ht) (parConv_ren ρ hr)
 
 theorem subConv_subTerm {A B : Term} (σ : Nat → Term) (h : SubConv A B) :
     SubConv (subTerm σ A) (subTerm σ B) := by
@@ -94,6 +98,10 @@ theorem subConv_subTerm {A B : Term} (σ : Nat → Term) (h : SubConv A B) :
     have h1' := parConv_subTerm σ h1; rw [subTerm_sigma] at h1'
     have h2' := parConv_subTerm σ h2; rw [subTerm_sigma] at h2'
     exact .sigma h1' h2' hfs hss (iha σ) (ihb (upSub σ))
+  | quot h1 h2 hle ht hr =>
+    have h1' := parConv_subTerm σ h1; rw [subTerm_quot] at h1'
+    have h2' := parConv_subTerm σ h2; rw [subTerm_quot] at h2'
+    exact .quot h1' h2' hle (parConv_subTerm σ ht) (parConv_subTerm σ hr)
 
 theorem subConv_subst {A B : Term} (ix : Nat) (v : Term) (h : SubConv A B) :
     SubConv (A.subst ix v) (B.subst ix v) := by
@@ -1032,6 +1040,7 @@ private theorem subConv_pi_inj {n1 n2 : String} {ds1 ds2 cs1 cs2 : USort} {d1 d2
       subConv_conv_right (subConv_conv_left hd2 hd21) (.symm hd1),
       subConv_conv_right (subConv_conv_left hc1 hc12) (.symm hc2)⟩
   | sigma h1 _ _ _ _ _ => exact absurd h1 parConv_pi_neq_sigma
+  | quot h1 _ _ _ _ => exact absurd (.symm h1) parConv_quot_neq_pi
 
 private theorem subConv_sigma_inj {n1 n2 : String} {fs1 fs2 ss1 ss2 : USort} {a1 a2 b1 b2 : Term}
     (h : SubConv (.sigma n1 fs1 ss1 a1 b1) (.sigma n2 fs2 ss2 a2 b2)) :
@@ -1047,26 +1056,26 @@ private theorem subConv_sigma_inj {n1 n2 : String} {fs1 fs2 ss1 ss2 : USort} {a1
     rcases parConv_sigma_inj h2 with ⟨_, _, _, ha2, hb2⟩
     exact ⟨subConv_conv_right (subConv_conv_left ha1 ha12) (.symm ha2),
       subConv_conv_right (subConv_conv_left hb1 hb12) (.symm hb2)⟩
+  | quot h1 _ _ _ _ => exact absurd (.symm h1) parConv_quot_neq_sigma
 
-private theorem subConv_quot_inj {u1 u2 : Level} {t1 t2 r1 r2 e1 e2 : Term}
+/-- Cumulative Quot injectivity (matching Rust `src/nbe.rs` and Lean `NbE.lean` 1-to-1!):
+    `u1.leq u2 = true`, invariant base type `ParConv t1 t2`, invariant relation `ParConv r1 r2`. -/
+theorem subConv_quot_inj {u1 u2 : Level} {t1 t2 r1 r2 e1 e2 : Term}
     (h : SubConv (.quot u1 t1 r1 e1) (.quot u2 t2 r2 e2)) :
-    u1 = u2 ∧ ParConv t1 t2 ∧ ParConv r1 r2 ∧ ParConv e1 e2 := by
+    u1.leq u2 = true ∧ ParConv t1 t2 ∧ ParConv r1 r2 := by
   cases h with
-  | conv hc => exact parConv_quot_inj hc
-  | sort h1 _ _ =>
-    rcases parConv_joinable h1 with ⟨w, hq, hs⟩
-    rcases parRedStar_quot hq with ⟨_, _, _, ew, _, _, _⟩
-    rw [parRedStar_sort hs] at ew; cases ew
-  | pi h1 _ _ _ _ _ _ =>
-    rcases parConv_joinable h1 with ⟨w, hq, hp⟩
-    rcases parRedStar_quot hq with ⟨_, _, _, ew1, _, _, _⟩
-    rcases parRedStar_pi hp with ⟨_, _, ew2, _, _⟩
-    rw [ew1] at ew2; cases ew2
-  | sigma h1 _ _ _ _ _ =>
-    rcases parConv_joinable h1 with ⟨w, hq, hs⟩
-    rcases parRedStar_quot hq with ⟨_, _, _, ew1, _, _, _⟩
-    rcases parRedStar_sigma hs with ⟨_, _, ew2, _, _⟩
-    rw [ew1] at ew2; cases ew2
+  | conv hc =>
+    rcases parConv_quot_inj hc with ⟨hu, ht, hr, _⟩
+    subst hu
+    exact ⟨Level.leq_refl _, ht, hr⟩
+  | sort h1 _ _ => exact absurd h1 parConv_quot_neq_sort
+  | pi h1 _ _ _ _ _ _ => exact absurd h1 parConv_quot_neq_pi
+  | sigma h1 _ _ _ _ _ => exact absurd h1 parConv_quot_neq_sigma
+  | quot h1 h2 hle ht hr =>
+    rcases parConv_quot_inj h1 with ⟨hu1, ht1, hr1, _⟩
+    rcases parConv_quot_inj h2 with ⟨hu2, ht2, hr2, _⟩
+    subst hu1; subst hu2
+    exact ⟨hle, .trans ht1 (.trans ht (.symm ht2)), .trans hr1 (.trans hr (.symm hr2))⟩
 
 -- ==================== 6. Subject Reduction Theorems ====================
 
@@ -1109,16 +1118,15 @@ theorem fullHasType_betaSnd_sr {Γ : List Term} {a b sigTy T : Term}
     subConv_subst 0 _ hB12
   exact .conv hb (subConv_trans (subConv_trans hargConv hBsub) hsubT)
 
-/-- **THEOREM (Subject Reduction for β-QuotRec)**:
-    If `Γ ⊢ quotRec ... onMk resp (quotMk ... x) : T`, then `Γ ⊢ onMk x : T`! -/
+/-- **THEOREM (Subject Reduction for β-QuotRec under Cumulative `Quot`)**:
+    Works even when `u2 ≤ u1` (`u2.leq u1 = true`) and `E1 ≠ E2`, matching Rust & Lean 1-to-1! -/
 theorem fullHasType_betaQuotRec_sr {Γ : List Term} {u1 u2 : Level} {A1 R1 E1 A2 R2 E2 : Term}
     {ms : USort} {m onMk resp x T : Term}
     (h : FullHasType Γ (.quotRec u1 A1 R1 E1 ms m onMk resp (.quotMk u2 A2 R2 E2 x)) T) :
     FullHasType Γ (.app onMk x) T := by
   rcases fullHasType_quotRec_inv h with ⟨_, _, honMk, _, hsc, hsubT⟩
   rcases fullHasType_quotMk_inv hsc with ⟨_, hx, hsubQ⟩
-  rcases subConv_quot_inj hsubQ with ⟨hu, hA, hR, hE⟩
-  cases hu
+  rcases subConv_quot_inj hsubQ with ⟨_, hA, hR⟩
   have hx1 : FullHasType Γ x A1 := .conv hx (.conv hA)
   have happ := FullHasType.app honMk hx1
   have hcod :
@@ -1128,31 +1136,30 @@ theorem fullHasType_betaQuotRec_sr {Γ : List Term} {u1 u2 : Level} {A1 R1 E1 A2
     rw [subst_eq_subTerm, subTerm_app, subTerm_quotMk, subTerm_var]
     simp only [substSub, beq_self_eq_true, ↓reduceIte, ← subst_eq_subTerm, subst_shift_cancel]
   rw [hcod] at happ
-  have hmkConv : ParConv (.quotMk u1 A1 R1 E1 x) (.quotMk u1 A2 R2 E2 x) := by
-    have hqA : ∀ {t1 t2 : Term}, ParConv t1 t2 → ∀ r e v, ParConv (.quotMk u1 t1 r e v) (.quotMk u1 t2 r e v) := by
+  -- Connect `.quotMk u1 A1 R1 E1 x` to `.quotMk u2 A2 R2 E2 x` via `ParConv` (using `quotMkErase`!)
+  have hmkConv : ParConv (.quotMk u1 A1 R1 E1 x) (.quotMk u2 A2 R2 E2 x) := by
+    have hqA : ∀ {t1 t2 : Term}, ParConv t1 t2 → ∀ r v, ParConv (.quotMk .zero t1 r .ttS v) (.quotMk .zero t2 r .ttS v) := by
       intro t1 t2 hc; induction hc with
-      | red hr => intro r e v; exact .red (.quotMk hr (parRed_refl r) (parRed_refl e) (parRed_refl v))
-      | symm _ ih => intro r e v; exact .symm (ih r e v)
-      | trans _ _ ih1 ih2 => intro r e v; exact .trans (ih1 r e v) (ih2 r e v)
-    have hqR : ∀ {r1 r2 : Term}, ParConv r1 r2 → ∀ t e v, ParConv (.quotMk u1 t r1 e v) (.quotMk u1 t r2 e v) := by
+      | red hr => intro r v; exact .red (.quotMkErase hr (parRed_refl r) (parRed_refl v))
+      | symm _ ih => intro r v; exact .symm (ih r v)
+      | trans _ _ ih1 ih2 => intro r v; exact .trans (ih1 r v) (ih2 r v)
+    have hqR : ∀ {r1 r2 : Term}, ParConv r1 r2 → ∀ t v, ParConv (.quotMk .zero t r1 .ttS v) (.quotMk .zero t r2 .ttS v) := by
       intro r1 r2 hc; induction hc with
-      | red hr => intro t e v; exact .red (.quotMk (parRed_refl t) hr (parRed_refl e) (parRed_refl v))
-      | symm _ ih => intro t e v; exact .symm (ih t e v)
-      | trans _ _ ih1 ih2 => intro t e v; exact .trans (ih1 t e v) (ih2 t e v)
-    have hqE : ∀ {e1 e2 : Term}, ParConv e1 e2 → ∀ t r v, ParConv (.quotMk u1 t r e1 v) (.quotMk u1 t r e2 v) := by
-      intro e1 e2 hc; induction hc with
-      | red hr => intro t r v; exact .red (.quotMk (parRed_refl t) (parRed_refl r) hr (parRed_refl v))
-      | symm _ ih => intro t r v; exact .symm (ih t r v)
-      | trans _ _ ih1 ih2 => intro t r v; exact .trans (ih1 t r v) (ih2 t r v)
-    exact .trans (hqA (.symm hA) R1 E1 x) (.trans (hqR (.symm hR) A2 E1 x) (hqE (.symm hE) A2 R2 x))
+      | red hr => intro t v; exact .red (.quotMkErase (parRed_refl t) hr (parRed_refl v))
+      | symm _ ih => intro t v; exact .symm (ih t v)
+      | trans _ _ ih1 ih2 => intro t v; exact .trans (ih1 t v) (ih2 t v)
+    have h1 : ParConv (.quotMk u1 A1 R1 E1 x) (.quotMk .zero A1 R1 .ttS x) :=
+      .red (.quotMkErase (parRed_refl A1) (parRed_refl R1) (parRed_refl x))
+    have h2 : ParConv (.quotMk u2 A2 R2 E2 x) (.quotMk .zero A2 R2 .ttS x) :=
+      .red (.quotMkErase (parRed_refl A2) (parRed_refl R2) (parRed_refl x))
+    exact .trans h1 (.trans (hqA (.symm hA) R1 x) (.trans (hqR (.symm hR) A2 x) (.symm h2)))
   have happCong : ∀ {q1 q2 : Term}, ParConv q1 q2 → ParConv (.app m q1) (.app m q2) := by
     intro q1 q2 hc
     induction hc with
     | red hr => exact .red (.app (parRed_refl m) hr)
     | symm _ ih => exact .symm ih
     | trans _ _ ih1 ih2 => exact .trans ih1 ih2
-  have happConv := happCong hmkConv
-  exact .conv happ (subConv_trans (.conv happConv) hsubT)
+  exact .conv happ (subConv_trans (.conv (happCong hmkConv)) hsubT)
 
 -- ==================== 7. Canonical-Form Non-Confusion Theorems ====================
 
@@ -1162,6 +1169,7 @@ private theorem subConv_not_emptyS_of_unitS (h : SubConv .unitS .emptyS) : False
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma _ h2 _ _ _ _ => exact parConv_sigma_neq_emptyS (.symm h2)
+  | quot _ h2 _ _ _ => exact parConv_quot_neq_emptyS (.symm h2)
 
 private theorem subConv_not_emptyS_of_sort {s : USort} (h : SubConv (.sort s) .emptyS) : False := by
   cases h with
@@ -1169,6 +1177,7 @@ private theorem subConv_not_emptyS_of_sort {s : USort} (h : SubConv (.sort s) .e
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi h1 _ _ _ _ _ _ => exact parConv_sort_neq_pi h1
   | sigma h1 _ _ _ _ _ => exact parConv_sort_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_sort (.symm h1)
 
 private theorem subConv_not_emptyS_of_pi {n ds cs d c} (h : SubConv (.pi n ds cs d c) .emptyS) : False := by
   cases h with
@@ -1176,6 +1185,7 @@ private theorem subConv_not_emptyS_of_pi {n ds cs d c} (h : SubConv (.pi n ds cs
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma h1 _ _ _ _ _ => exact parConv_pi_neq_sigma h1
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_pi (.symm h1)
 
 private theorem subConv_not_emptyS_of_sigma {n fs ss a b} (h : SubConv (.sigma n fs ss a b) .emptyS) : False := by
   cases h with
@@ -1183,6 +1193,7 @@ private theorem subConv_not_emptyS_of_sigma {n fs ss a b} (h : SubConv (.sigma n
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma _ h2 _ _ _ _ => exact parConv_sigma_neq_emptyS (.symm h2)
+  | quot h1 _ _ _ _ => exact parConv_quot_neq_sigma (.symm h1)
 
 private theorem subConv_not_emptyS_of_quot {u t r e} (h : SubConv (.quot u t r e) .emptyS) : False := by
   cases h with
@@ -1190,6 +1201,7 @@ private theorem subConv_not_emptyS_of_quot {u t r e} (h : SubConv (.quot u t r e
   | sort _ h2 _ => exact parConv_sort_neq_emptyS (.symm h2)
   | pi _ h2 _ _ _ _ _ => exact parConv_pi_neq_emptyS (.symm h2)
   | sigma _ h2 _ _ _ _ => exact parConv_sigma_neq_emptyS (.symm h2)
+  | quot _ h2 _ _ _ => exact parConv_quot_neq_emptyS (.symm h2)
 
 /-- No canonical `ttS` can ever be typed as `EmptyS` (in ANY context `Γ`). -/
 theorem fullHasType_ttS_not_emptyS (Γ : List Term) : ¬ FullHasType Γ .ttS .emptyS :=
@@ -1219,5 +1231,335 @@ theorem fullHasType_quotMk_not_emptyS (Γ : List Term) (u : Level) (A R E a : Te
   intro h
   rcases fullHasType_quotMk_inv h with ⟨_, _, hsub⟩
   exact subConv_not_emptyS_of_quot hsub
+
+-- ==================== 8. Universe Substitution for `ParRed`, `ParConv`, `SubConv`, and `FullHasType` (incl. `Quot`) ====================
+
+private theorem mapTermList_substLevels_eq (env : List (String × Level)) (hne : env.isEmpty = false) :
+    ∀ ts : List Term,
+      Term.mapTermList (fun i _ => .var i) (Level.subst env) 0 ts = ts.map (Term.substLevels env)
+  | [] => rfl
+  | t :: ts => by
+    simp only [Term.mapTermList, List.map_cons, substLevels_nonempty_eq env hne,
+      mapTermList_substLevels_eq env hne ts]
+
+private theorem parRed_substLevels_nonempty (env : List (String × Level)) (hne : env.isEmpty = false)
+    {t u : Term} (h : ParRed t u) : ParRed (t.substLevels env) (u.substLevels env) := by
+  refine ParRed.rec
+    (motive_1 := fun a b _ => ParRed (a.substLevels env) (b.substLevels env))
+    (motive_2 := fun xs ys _ => ParRedList (xs.map (Term.substLevels env)) (ys.map (Term.substLevels env)))
+    ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ h
+  · intro i; simp only [substLevels_nonempty_eq env hne, Term.mapTerm]; exact .var i
+  · intro n ls; simp only [substLevels_nonempty_eq env hne, Term.mapTerm]; exact .const n _
+  · intro s; simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq]; exact .sort _
+  · intro n ds cs d d' c c' _ _ ihd ihc
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+      mapTerm_level_depth_indep _ 1 0] at ihd ihc ⊢
+    exact .pi ihd ihc
+  · intro n d d' b b' _ _ ihd ihb
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm,
+      mapTerm_level_depth_indep _ 1 0] at ihd ihb ⊢
+    exact .lam ihd ihb
+  · intro f f' a a' _ _ ihf iha
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at ihf iha ⊢
+    exact .app ihf iha
+  · intro n dom body body' arg arg' _ _ ihb iha
+    rw [subst_substLevels_comm]
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm,
+      mapTerm_level_depth_indep _ 1 0] at ihb iha ⊢
+    simp only [← substLevels_nonempty_eq env hne] at ihb iha ⊢
+    exact .betaPi ihb iha
+  · intro n fs ss a a' b b' _ _ iha ihb
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+      mapTerm_level_depth_indep _ 1 0] at iha ihb ⊢
+    exact .sigma iha ihb
+  · intro a a' b b' s s' _ _ _ iha ihb ihs
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iha ihb ihs ⊢
+    exact .pair iha ihb ihs
+  · intro p p' _ ihp
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at ihp ⊢
+    exact .fst ihp
+  · intro a a' b sigTy _ iha
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iha ⊢
+    exact .betaFst iha
+  · intro p p' _ ihp
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at ihp ⊢
+    exact .snd ihp
+  · intro a b b' sigTy _ ihb
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at ihb ⊢
+    exact .betaSnd ihb
+  · simp only [substLevels_nonempty_eq env hne, Term.mapTerm]; exact .unitS
+  · simp only [substLevels_nonempty_eq env hne, Term.mapTerm]; exact .ttS
+  · simp only [substLevels_nonempty_eq env hne, Term.mapTerm]; exact .emptyS
+  · intro t t' p p' _ _ iht ihp
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iht ihp ⊢
+    exact .exfalso iht ihp
+  · intro s t t' l l' r r' _ _ _ iht ihl ihr
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at iht ihl ihr ⊢
+    exact .obsEq iht ihl ihr
+  · intro ty l r
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Term.mapSort]
+    exact .obsEqSProp _ _ _
+  · intro u P P' Q Q' _ _ ihP ihQ
+    rw [substLevels_andS]
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Term.mapSort,
+      mapTerm_level_depth_indep _ 1 0] at ihP ihQ ⊢
+    simp only [← substLevels_nonempty_eq env hne] at ihP ihQ ⊢
+    rw [← shift_substLevels_comm, ← shift_substLevels_comm]
+    exact .obsEqPropExt ihP ihQ
+  · intro u u' s1 s2 hu hd
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, USort.subst, Level.subst]
+    exact .obsEqSortEq (Level.eqv_subst env hu) (USort.decideEq_equal_subst env hd)
+  · intro u u' s1 s2 hu hd
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, USort.subst, Level.subst]
+    exact .obsEqSortDisj (Level.eqv_subst env hu) (USort.decideEq_disjoint_subst env hd)
+  · intro u l1 l2 l3 ty rel rel' eqv t1 r1 e1 a a' t2 r2 e2 b b' _ _ _ ihr iha ihb
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Term.mapSort] at ihr iha ihb ⊢
+    exact .obsEqQuotMk ihr iha ihb
+  · intro s t t' v v' _ _ iht ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at iht ihv ⊢
+    exact .refl iht ihv
+  · intro s t t' m m' l l' r r' e e' p p' _ _ _ _ _ _ iht ihm ihl ihr ihe ihp
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at iht ihm ihl ihr ihe ihp ⊢
+    exact .substS iht ihm ihl ihr ihe ihp
+  · intro u f f' t t' e e' v v' _ _ _ _ ihf iht ihe ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at ihf iht ihe ihv ⊢
+    exact .cast ihf iht ihe ihv
+  · intro u s1 s2 e v v' heqv _ ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at ihv ⊢
+    have hsub : (s1.subst env).eqv (s2.subst env) = true := by
+      cases s1 <;> cases s2 <;> simp [USort.eqv, USort.subst] at heqv ⊢
+      exact Level.eqv_subst env heqv
+    exact .castSortEq hsub ihv
+  · intro u t t' e e' v v' _ _ _ iht ihe ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iht ihe ihv ⊢
+    exact .castRefl iht ihe ihv
+  · intro u t t' r r' e e' _ _ _ iht ihr ihe
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iht ihr ihe ⊢
+    exact .quot iht ihr ihe
+  · intro u t t' r r' e e' v v' _ _ _ _ iht ihr ihe ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at iht ihr ihe ihv ⊢
+    exact .quotMk iht ihr ihe ihv
+  · intro u t t' r r' e v v' _ _ _ iht ihr ihv
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Level.subst] at iht ihr ihv ⊢
+    exact .quotMkErase iht ihr ihv
+  · intro u t t' r r' e e' ms m m' o o' rp rp' sc sc' _ _ _ _ _ _ _ iht ihr ihe ihm iho ihrp ihsc
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at iht ihr ihe ihm iho ihrp ihsc ⊢
+    exact .quotRec iht ihr ihe ihm iho ihrp ihsc
+  · intro l1 l2 ty rel eqv t1 r1 e1 ms m o o' resp x x' _ _ iho ihx
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at iho ihx ⊢
+    exact .betaQuotRec iho ihx
+  · intro ind ls ms ps ps' m m' bs bs' sc sc' _ _ _ _ ihps ihm ihbs ihsc
+    simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+      mapTermList_substLevels_eq env hne] at ihm ihsc ⊢
+    exact .indRec ihps ihm ihbs ihsc
+  · exact .nil
+  · intro _ _ _ _ _ _ iht ihts; exact .cons iht ihts
+
+theorem parRed_substLevels (env : List (String × Level)) {t u : Term} (h : ParRed t u) :
+    ParRed (t.substLevels env) (u.substLevels env) := by
+  by_cases hemp : env.isEmpty = true
+  · simpa [Term.substLevels, hemp] using h
+  · exact parRed_substLevels_nonempty env (Bool.eq_false_iff.mpr hemp) h
+
+theorem parConv_substLevels (env : List (String × Level)) {t u : Term} (h : ParConv t u) :
+    ParConv (t.substLevels env) (u.substLevels env) := by
+  induction h with
+  | red hr => exact .red (parRed_substLevels env hr)
+  | symm _ ih => exact .symm ih
+  | trans _ _ ih1 ih2 => exact .trans ih1 ih2
+
+theorem subConv_substLevels (env : List (String × Level)) {A B : Term} (h : SubConv A B) :
+    SubConv (A.substLevels env) (B.substLevels env) := by
+  by_cases hemp : env.isEmpty = true
+  · simpa [Term.substLevels, hemp] using h
+  · have hne : env.isEmpty = false := Bool.eq_false_iff.mpr hemp
+    induction h with
+    | conv hc => exact .conv (parConv_substLevels env hc)
+    | sort h1 h2 hle =>
+      have h1' := parConv_substLevels env h1
+      have h2' := parConv_substLevels env h2
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at h1' h2'
+      simp only [← substLevels_nonempty_eq env hne] at h1' h2'
+      exact .sort h1' h2' (USort.leq_subst env hle)
+    | pi h1 h2 hds hcs _ _ _ ihd1 ihd2 ihc =>
+      have h1' := parConv_substLevels env h1
+      have h2' := parConv_substLevels env h2
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at h1' h2'
+      simp only [← substLevels_nonempty_eq env hne] at h1' h2'
+      have his : ∀ s : USort, (s.subst env).isSProp = s.isSProp := by intro s; cases s <;> rfl
+      exact .pi h1' h2' (by rw [his, his, hds]) (by rw [his, his, hcs]) ihd1 ihd2 ihc
+    | sigma h1 h2 hfs hss _ _ iha ihb =>
+      have h1' := parConv_substLevels env h1
+      have h2' := parConv_substLevels env h2
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at h1' h2'
+      simp only [← substLevels_nonempty_eq env hne] at h1' h2'
+      have his : ∀ s : USort, (s.subst env).isSProp = s.isSProp := by intro s; cases s <;> rfl
+      exact .sigma h1' h2' (by rw [his, his, hfs]) (by rw [his, his, hss]) iha ihb
+    | quot h1 h2 hle ht hr =>
+      have h1' := parConv_substLevels env h1
+      have h2' := parConv_substLevels env h2
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm] at h1' h2'
+      simp only [← substLevels_nonempty_eq env hne] at h1' h2'
+      exact .quot h1' h2' (Level.leq_subst env hle) (parConv_substLevels env ht) (parConv_substLevels env hr)
+
+private theorem substLevels_quotEquivProp (env : List (String × Level)) (hne : env.isEmpty = false)
+    (u : Level) (A R : Term) :
+    (Check.buildIsEquivRelType u A R).substLevels env =
+      Check.buildIsEquivRelType (u.subst env) (A.substLevels env) (R.substLevels env) := by
+  have hd : ∀ (d : Nat) (x : Term),
+      Term.mapTerm (fun i _ => .var i) (Level.subst env) d x = x.substLevels env := fun d x => by
+    rw [mapTerm_level_depth_indep _ d 0, ← substLevels_nonempty_eq env hne]
+  unfold Check.buildIsEquivRelType Term.apps
+  simp only [List.foldl, substLevels_andS]
+  simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, USort.subst]
+  simp only [hd, ← shift_substLevels_comm]
+
+private theorem substLevels_quotRespProp (env : List (String × Level)) (hne : env.isEmpty = false)
+    (u : Level) (A R E : Term) (ms : USort) (m onMk : Term) :
+    (quotDepRespProp u A R E ms m onMk).substLevels env =
+      quotDepRespProp (u.subst env) (A.substLevels env) (R.substLevels env) (E.substLevels env)
+        (ms.subst env) (m.substLevels env) (onMk.substLevels env) := by
+  have hd : ∀ (d : Nat) (x : Term),
+      Term.mapTerm (fun i _ => .var i) (Level.subst env) d x = x.substLevels env := fun d x => by
+    rw [mapTerm_level_depth_indep _ d 0, ← substLevels_nonempty_eq env hne]
+  unfold quotDepRespProp Check.buildDepQuotRespBody Term.apps
+  cases ms with
+  | sprop =>
+    simp only [List.foldl, substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, USort.subst]
+    simp only [hd, ← shift_substLevels_comm]
+  | type ml =>
+    simp only [List.foldl, substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+      USort.subst, Level.subst]
+    simp only [hd, ← shift_substLevels_comm]
+    have hinner :
+        (Term.app (m.shift 3 0)
+          (.quotMk u (A.shift 3 0) (R.shift 3 0) (E.shift 3 0) (.var 2))).substLevels env =
+        Term.app ((m.substLevels env).shift 3 0)
+          (.quotMk (u.subst env) ((A.substLevels env).shift 3 0)
+            ((R.substLevels env).shift 3 0) ((E.substLevels env).shift 3 0) (.var 2)) := by
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm]
+      simp only [hd, ← shift_substLevels_comm]
+    rw [hinner]
+
+/-- **THEOREM (Universe Substitution Theorem for Full Core OTT including `Quot`, `QuotMk`, `QuotRec`, and cumulative `SubConv`)**. -/
+theorem fullHasType_substLevels (env : List (String × Level)) {Γ : List Term} {t A : Term}
+    (h : FullHasType Γ t A) :
+    FullHasType (Γ.map (Term.substLevels env)) (t.substLevels env) (A.substLevels env) := by
+  by_cases hemp : env.isEmpty = true
+  · have hmap : ∀ xs : List Term, xs.map (Term.substLevels env) = xs := by
+      intro xs
+      induction xs with
+      | nil => rfl
+      | cons x xs ih => simp [Term.substLevels, hemp, ih]
+    rw [hmap Γ]
+    simpa [Term.substLevels, hemp] using h
+  · have hne : env.isEmpty = false := Bool.eq_false_iff.mpr hemp
+    induction h with
+    | var hget =>
+      rw [← shift_substLevels_comm]
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm]
+      rw [← substLevels_nonempty_eq env hne]
+      exact .var (by simp [List.getElem?_map, hget])
+    | sort Γ s =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, usort_sortOf_subst]
+      exact .sort _ (s.subst env)
+    | pi _ hds _ hcs ihA ihB =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihA ihB ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihB ⊢
+      exact .conv (.pi ihA (USort.leq_subst env hds) ihB (USort.leq_subst env hcs))
+        (.sort (.red (.sort _)) (.red (.sort _)) (usort_piSort_subst_leq env _ _).2)
+    | lam _ _ _ ihA ihB iht =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihA ihB iht ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihB iht ⊢
+      exact .lam ihA ihB iht
+    | app _ _ ihf iha =>
+      rw [subst_substLevels_comm]
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihf ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihf ⊢
+      exact .app ihf iha
+    | sigma _ hfs _ hss ihA ihB =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihA ihB ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihB ⊢
+      exact .conv (.sigma ihA (USort.leq_subst env hfs) ihB (USort.leq_subst env hss))
+        (.sort (.red (.sort _)) (.red (.sort _)) (usort_sigmaSort_subst_leq env _ _).2)
+    | pair _ _ _ ihSig iha ihb =>
+      rw [subst_substLevels_comm] at ihb
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihSig ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihSig ⊢
+      have ihSig' := FullHasType.conv ihSig
+        (.sort (.red (.sort _)) (.red (.sort _)) (usort_sigmaSort_subst_leq env _ _).1)
+      exact .pair ihSig' iha ihb
+    | fst _ ihp =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihp ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihp ⊢
+      exact .fst ihp
+    | snd _ ihp =>
+      rw [subst_substLevels_comm]
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0] at ihp ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihp ⊢
+      exact .snd ihp
+    | unitS _ =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Term.mapSort]
+      exact .unitS _
+    | ttS _ =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm]
+      exact .ttS _
+    | emptyS _ =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, Term.mapSort]
+      exact .emptyS _
+    | exfalso _ _ ihA ihp =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at ihA ihp ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihp ⊢
+      exact .exfalso ihA ihp
+    | obsEq _ hs _ _ ihA iha ihb =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at ihA ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ⊢
+      exact .obsEq ihA (USort.leq_subst env hs) iha ihb
+    | refl _ hs _ ihA iha =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq] at ihA ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ⊢
+      exact .refl ihA (USort.leq_subst env hs) iha
+    | substS _ hs _ _ _ _ _ ihA ihP iha ihb ihe ihprf =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        USort.type0, USort.subst, Level.subst] at ihA ihP ihe ihprf ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihP ihe ihprf ⊢
+      exact .substS ihA (USort.leq_subst env hs) ihP iha ihb ihe ihprf
+    | cast _ hsA _ hsB _ _ ihA ihB ihe iha =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        USort.subst, Level.subst] at ihA ihB ihe ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihB ihe ⊢
+      exact .cast ihA (USort.leq_subst env hsA) ihB (USort.leq_subst env hsB) ihe iha
+    | castRefl _ hsA _ _ ihA ihe iha =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        USort.subst, Level.subst] at ihA ihe ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihA ihe ⊢
+      exact .castRefl ihA (USort.leq_subst env hsA) ihe iha
+    | quot _ hsA _ _ ihA ihR ihE =>
+      rw [substLevels_quotEquivProp env hne] at ihE
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0, USort.subst, Level.subst] at ihA ihR ⊢
+      simp only [← substLevels_nonempty_eq env hne, ← shift_substLevels_comm] at ihA ihR ⊢
+      exact .quot ihA (USort.leq_subst env hsA) ihR ihE
+    | quotMk _ _ ihQ iha =>
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq, USort.subst] at ihQ ⊢
+      simp only [← substLevels_nonempty_eq env hne] at ihQ ⊢
+      exact .quotMk ihQ iha
+    | quotRec _ _ _ _ _ ihQ ihm iho ihr ihsc =>
+      rw [substLevels_quotRespProp env hne] at ihr
+      simp only [substLevels_nonempty_eq env hne, Term.mapTerm, mapSort_subst_eq,
+        mapTerm_level_depth_indep _ 1 0, usort_sortOf_subst] at ihQ ihm iho ihsc ⊢
+      simp only [← substLevels_nonempty_eq env hne, ← shift_substLevels_comm] at ihQ ihm iho ihsc ⊢
+      exact .quotRec ihQ ihm iho ihr ihsc
+    | conv _ hsub iht =>
+      exact .conv iht (subConv_substLevels env hsub)
 
 end Aletheia.Proofs

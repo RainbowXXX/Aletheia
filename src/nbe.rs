@@ -1903,7 +1903,7 @@ pub fn conv_val_with_fuel(
         (Val::Quot { level: l1, ty: t1, rel: r1, .. }, Val::Quot { level: l2, ty: t2, rel: r2, .. }) => {
             let lvl_ok = if allow_cumul { l1.leq(l2) } else { l1 == l2 };
             Ok(lvl_ok
-                && conv_val_with_fuel(genv, lvl, var_types, t1, t2, allow_cumul, fuel)?
+                && conv_val_with_fuel(genv, lvl, var_types, t1, t2, false, fuel)?
                 && conv_val_with_fuel(genv, lvl, var_types, r1, r2, false, fuel)?)
         }
         (Val::QuotMk { ty: t1, rel: r1, val: v1, .. }, Val::QuotMk { ty: t2, rel: r2, val: v2, .. }) => {

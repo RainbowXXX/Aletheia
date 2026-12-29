@@ -1179,3 +1179,51 @@ fn whitebox_metatheory_universe_substitution_and_subject_reduction() {
     }
     let _ = poly_id_ty;
 }
+
+/// 19. Quot cumulativity: level is covariant (`Quot 0 A R <= Quot 1 A R`),
+///     but base type `A` MUST be invariant (`Quot 0 (Type 0) R </= Quot 1 (Type 1) R`)
+///     to preserve Subject Reduction of `QuotRec`!
+#[test]
+fn whitebox_quot_base_type_invariant_level_covariant() {
+    let env = Environment::new();
+    let rel = Rc::new(Val::Lam {
+        name: "x".to_string(),
+        dom: Rc::new(Val::Sort(Sort::type0())),
+        body: nbe::Closure::Const(Rc::new(Val::Lam {
+            name: "y".to_string(),
+            dom: Rc::new(Val::Sort(Sort::type0())),
+            body: nbe::Closure::Const(Rc::new(Val::UnitS)),
+        })),
+    });
+    let eqv = Rc::new(Val::TtS);
+
+    let q_t0_l1 = Val::Quot {
+        level: Level::from_usize(1),
+        ty: Rc::new(Val::Sort(Sort::type0())),
+        rel: rel.clone(),
+        equiv: eqv.clone(),
+    };
+    let q_t0_l2 = Val::Quot {
+        level: Level::from_usize(2),
+        ty: Rc::new(Val::Sort(Sort::type0())),
+        rel: rel.clone(),
+        equiv: eqv.clone(),
+    };
+    let q_t1_l2 = Val::Quot {
+        level: Level::from_usize(2),
+        ty: Rc::new(Val::Sort(Sort::Type(Level::from_usize(1)))),
+        rel,
+        equiv: eqv,
+    };
+
+    // Level cumulativity with same base type is allowed:
+    assert!(
+        nbe::conv_subtype(&env, 0, &[], &q_t0_l1, &q_t0_l2).unwrap(),
+        "Quot level cumulativity with identical base type should succeed"
+    );
+    // Covariant base type MUST be rejected (would break QuotRec Subject Reduction):
+    assert!(
+        !nbe::conv_subtype(&env, 0, &[], &q_t0_l1, &q_t1_l2).unwrap(),
+        "Quot MUST be invariant in its base type (Type 0 vs Type 1 must fail)"
+    );
+}

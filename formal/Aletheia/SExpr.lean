@@ -17,59 +17,65 @@ private inductive Tok where
   | atom (s : String)
   | str (s : String)
 
-private partial def tokenizeAux (chars : List Char) (acc : List Tok) : Except String (List Tok) :=
-  match chars with
-  | [] => .ok acc.reverse
-  | c :: cs =>
-    if c.isWhitespace then tokenizeAux cs acc
-    else if c == '(' then tokenizeAux cs (.lparen :: acc)
-    else if c == ')' then tokenizeAux cs (.rparen :: acc)
+private def readStrAux : List Char → List Char → Except String (String × List Char)
+  | [], _ => .error "unterminated string literal"
+  | '"' :: rest, buf => .ok (String.ofList buf.reverse, rest)
+  | '\\' :: esc :: rest, buf =>
+    let ch := match esc with
+      | '"' => '"'
+      | '\\' => '\\'
+      | 'n' => '\n'
+      | 'r' => '\r'
+      | 't' => '\t'
+      | other => other
+    readStrAux rest (ch :: buf)
+  | '\\' :: [], _ => .error "unterminated escape in string literal"
+  | ch :: rest, buf => readStrAux rest (ch :: buf)
+
+private def tokenizeAux : Nat → List Char → List Tok → Except String (List Tok)
+  | 0, _, _ => .error "S-expression tokenizer fuel exhausted"
+  | _, [], acc => .ok acc.reverse
+  | fuel + 1, c :: cs, acc =>
+    if c.isWhitespace then tokenizeAux fuel cs acc
+    else if c == '(' then tokenizeAux fuel cs (.lparen :: acc)
+    else if c == ')' then tokenizeAux fuel cs (.rparen :: acc)
     else if c == ';' then
       let rest := cs.dropWhile (· != '\n')
-      tokenizeAux rest acc
+      tokenizeAux fuel rest acc
     else if c == '"' then
-      let rec readStr (rem : List Char) (buf : List Char) : Except String (String × List Char) :=
-        match rem with
-        | [] => .error "unterminated string literal"
-        | '"' :: rest => .ok (String.ofList buf.reverse, rest)
-        | '\\' :: esc :: rest =>
-          let ch := match esc with
-            | '"' => '"'
-            | '\\' => '\\'
-            | 'n' => '\n'
-            | 'r' => '\r'
-            | 't' => '\t'
-            | other => other
-          readStr rest (ch :: buf)
-        | '\\' :: [] => .error "unterminated escape in string literal"
-        | ch :: rest => readStr rest (ch :: buf)
-      match readStr cs [] with
-      | .ok (s, rest) => tokenizeAux rest (.str s :: acc)
+      match readStrAux cs [] with
+      | .ok (s, rest) => tokenizeAux fuel rest (.str s :: acc)
       | .error e => .error e
     else
       let isAtomChar (ch : Char) := !ch.isWhitespace && ch != '(' && ch != ')' && ch != '"' && ch != ';'
       let atomChars := c :: cs.takeWhile isAtomChar
       let rest := cs.dropWhile isAtomChar
-      tokenizeAux rest (.atom (String.ofList atomChars) :: acc)
+      tokenizeAux fuel rest (.atom (String.ofList atomChars) :: acc)
 
-private partial def parseOne : List Tok → Except String (SExpr × List Tok)
-  | [] => .error "unexpected end of input"
-  | .rparen :: _ => .error "unexpected `)`"
-  | .atom s :: rest => .ok (.atom s, rest)
-  | .str s :: rest => .ok (.str s, rest)
-  | .lparen :: rest => parseList rest []
-where
-  parseList (toks : List Tok) (acc : List SExpr) : Except String (SExpr × List Tok) :=
-    match toks with
-    | [] => .error "unterminated `(`"
-    | .rparen :: rest => .ok (.list acc.reverse, rest)
-    | _ => do
-      let (e, rest) ← parseOne toks
-      parseList rest (e :: acc)
+mutual
+
+private def parseOne : Nat → List Tok → Except String (SExpr × List Tok)
+  | 0, _ => .error "S-expression parser fuel exhausted"
+  | _, [] => .error "unexpected end of input"
+  | _, .rparen :: _ => .error "unexpected `)`"
+  | _, .atom s :: rest => .ok (.atom s, rest)
+  | _, .str s :: rest => .ok (.str s, rest)
+  | fuel + 1, .lparen :: rest => parseList fuel rest []
+
+private def parseList : Nat → List Tok → List SExpr → Except String (SExpr × List Tok)
+  | 0, _, _ => .error "S-expression parser fuel exhausted"
+  | _, [], _ => .error "unterminated `(`"
+  | _, .rparen :: rest, acc => .ok (.list acc.reverse, rest)
+  | fuel + 1, toks, acc => do
+    let (e, rest) ← parseOne fuel toks
+    parseList fuel rest (e :: acc)
+
+end
 
 def parse (input : String) : Except String SExpr := do
-  let toks ← tokenizeAux input.toList []
-  let (expr, rest) ← parseOne toks
+  let chars := input.toList
+  let toks ← tokenizeAux (chars.length + 1) chars []
+  let (expr, rest) ← parseOne (toks.length + 1) toks
   if rest.isEmpty then .ok expr
   else .error "trailing tokens after top-level S-expression"
 
@@ -107,7 +113,9 @@ def decodeUSort : SExpr → Except String USort
   | .list [.atom "type", l] => return .type (← decodeLevel l)
   | _ => .error "invalid sort S-expression"
 
-partial def decodeTerm : SExpr → Except String Term
+mutual
+
+def decodeTerm : SExpr → Except String Term
   | .list [.atom "var", n] => return .var (← asNat n)
   | .list [.atom "const", n, ls] => do
     let name ← asStr n
@@ -148,16 +156,22 @@ partial def decodeTerm : SExpr → Except String Term
   | .list [.atom "quotrec", lvl, t, r, e, ms, m, onMk, resp, sc] =>
     return .quotRec (← decodeLevel lvl) (← decodeTerm t) (← decodeTerm r) (← decodeTerm e)
       (← decodeUSort ms) (← decodeTerm m) (← decodeTerm onMk) (← decodeTerm resp) (← decodeTerm sc)
-  | .list [.atom "indrec", ind, ls, ms, ps, m, bs, sc] => do
+  | .list [.atom "indrec", ind, ls, ms, .list ps, m, .list bs, sc] => do
     let indName ← asStr ind
     let levels ← (← asList ls).mapM decodeLevel
     let motiveUSort ← decodeUSort ms
-    let params ← (← asList ps).mapM decodeTerm
+    let params ← decodeTermList ps
     let motive ← decodeTerm m
-    let branches ← (← asList bs).mapM decodeTerm
+    let branches ← decodeTermList bs
     let scrut ← decodeTerm sc
     return .indRec indName levels motiveUSort params motive branches scrut
   | _ => .error "invalid term S-expression"
+
+def decodeTermList : List SExpr → Except String (List Term)
+  | [] => .ok []
+  | x :: xs => return (← decodeTerm x) :: (← decodeTermList xs)
+
+end
 
 def decodeParam : SExpr → Except String ParamDecl
   | .list [.atom "param", n, ty, s] =>

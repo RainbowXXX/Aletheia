@@ -838,7 +838,7 @@ def convVal : Nat → Env → Lvl → List Val → Val → Val → Bool → Chec
     | .quot l1 t1 r1 _, .quot l2 t2 r2 _ => do
       let lvlOk := if allowCumul then l1.leq l2 else l1 == l2
       if !lvlOk then return false
-      if !(← convVal fuel genv lvl varTypes t1 t2 allowCumul) then return false
+      if !(← convVal fuel genv lvl varTypes t1 t2 false) then return false
       convVal fuel genv lvl varTypes r1 r2 false
     | .quotMk _ t1 r1 _ x1, .quotMk _ t2 r2 _ x2 => do
       if !(← convVal fuel genv lvl varTypes t1 t2 false) then return false
