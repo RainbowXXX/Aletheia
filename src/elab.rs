@@ -334,7 +334,8 @@ impl ElabState {
                     })
                     .collect();
 
-                // Register temporary inductive header so constructors can refer to it
+                // Elaborate constructors against an isolated temporary clone of `self.env`
+                // so the verified `self.env` is NEVER mutated directly by the elaborator!
                 let temp_ind = InductiveDecl {
                     name: name.clone(),
                     univ_params: univ_params.clone(),
@@ -342,62 +343,75 @@ impl ElabState {
                     sort: ind_sort.clone(),
                     ctors: Vec::new(),
                 };
-                self.env
-                    .insert(name.clone(), DeclEntry::Inductive(Rc::new(temp_ind)));
-                self.binder_infos.insert(name.clone(), param_kinds.clone());
+                let temp_env = self.env.clone_with_temp_inductive(temp_ind);
+                let saved_env = std::mem::replace(&mut self.env, temp_env);
+                let prev_binder_info = self
+                    .binder_infos
+                    .insert(name.clone(), param_kinds.clone());
 
                 let expected_univ_levels: Vec<Rc<Level>> =
                     univ_params.iter().map(Level::param).collect();
                 let mut core_ctors = Vec::new();
                 let mut ctor_binder_infos = Vec::new();
-                for sc in ctors {
-                    let saved = ctx.lvl();
-                    let (flat_fields, field_kinds) = self.elab_binders(&mut ctx, &sc.binders)?;
-                    let mut fields = Vec::new();
-                    for (fi, (fname, fsort, fty)) in flat_fields.into_iter().enumerate() {
-                        let rec_shape = match kernel::verify_strict_positivity_and_shape(
-                            name,
-                            &expected_univ_levels,
-                            params.len(),
-                            fi,
-                            &fty,
-                        ) {
-                            Ok(shape) => shape,
-                            Err(msg) => {
-                                self.env.decls.remove(name);
-                                return Err(ElabError::new(
+                let elab_ctors_res: Result<(), ElabError> = (|| {
+                    for sc in ctors {
+                        let saved = ctx.lvl();
+                        let (flat_fields, field_kinds) = self.elab_binders(&mut ctx, &sc.binders)?;
+                        let mut fields = Vec::new();
+                        for (fi, (fname, fsort, fty)) in flat_fields.into_iter().enumerate() {
+                            let rec_shape = kernel::verify_strict_positivity_and_shape(
+                                name,
+                                &expected_univ_levels,
+                                params.len(),
+                                fi,
+                                &fty,
+                            )
+                            .map_err(|msg| {
+                                ElabError::new(
                                     format!(
                                         "strict positivity violation in constructor `{name}.{}` field `{fname}`: {msg}",
                                         sc.name
                                     ),
                                     sc.span,
-                                ));
-                            }
-                        };
-                        fields.push(FieldDecl {
-                            name: fname,
-                            ty: fty,
-                            sort: fsort,
-                            rec_shape,
+                                )
+                            })?;
+                            fields.push(FieldDecl {
+                                name: fname,
+                                ty: fty,
+                                sort: fsort,
+                                rec_shape,
+                            });
+                        }
+                        while ctx.lvl() > saved {
+                            ctx.pop();
+                        }
+                        let full_cname = format!("{name}.{}", sc.name);
+                        let mut all_kinds: Vec<BinderKind> =
+                            vec![BinderKind::Implicit; params.len()];
+                        all_kinds.extend(field_kinds);
+                        ctor_binder_infos.push((full_cname.clone(), all_kinds));
+                        core_ctors.push(CtorDecl {
+                            name: full_cname,
+                            fields,
                         });
                     }
-                    while ctx.lvl() > saved {
-                        ctx.pop();
+                    Ok(())
+                })();
+
+                // Always restore the untouched verified environment!
+                self.env = saved_env;
+                if let Err(e) = elab_ctors_res {
+                    match prev_binder_info {
+                        Some(old) => {
+                            self.binder_infos.insert(name.clone(), old);
+                        }
+                        None => {
+                            self.binder_infos.remove(name);
+                        }
                     }
-                    let full_cname = format!("{name}.{}", sc.name);
-                    // Constructor params are implicit by default when calling `List.cons x xs`!
-                    let mut all_kinds: Vec<BinderKind> =
-                        vec![BinderKind::Implicit; params.len()];
-                    all_kinds.extend(field_kinds);
-                    ctor_binder_infos.push((full_cname.clone(), all_kinds));
-                    core_ctors.push(CtorDecl {
-                        name: full_cname,
-                        fields,
-                    });
+                    return Err(e);
                 }
 
-                // Remove temp and register cleanly via kernel!
-                self.env.decls.remove(name);
                 let ind_decl = InductiveDecl {
                     name: name.clone(),
                     univ_params: univ_params.clone(),
@@ -405,8 +419,17 @@ impl ElabState {
                     sort: ind_sort,
                     ctors: core_ctors,
                 };
-                kernel::add_inductive(&mut self.env, ind_decl)
-                    .map_err(|e| ElabError::new(e.0, *span))?;
+                if let Err(e) = kernel::add_inductive(&mut self.env, ind_decl) {
+                    match prev_binder_info {
+                        Some(old) => {
+                            self.binder_infos.insert(name.clone(), old);
+                        }
+                        None => {
+                            self.binder_infos.remove(name);
+                        }
+                    }
+                    return Err(ElabError::new(e.0, *span));
+                }
                 for (cname, kinds) in ctor_binder_infos {
                     self.binder_infos.insert(cname, kinds);
                 }
@@ -2229,6 +2252,12 @@ impl ElabState {
         for h_id in 0..hole_types.len() {
             if hole_is_instance[h_id] && hole_sols[h_id].is_none() {
                 let target = subst_holes(&self.env, &hole_types[h_id], hole_base, &hole_sols);
+                if contains_hole(&target, hole_base) {
+                    return Err(ElabError::new(
+                        "cannot synthesize typeclass instance with unresolved implicit arguments",
+                        span,
+                    ));
+                }
                 if let Some(inst_term) = self.resolve_instance(ctx, &target) {
                     let inst_val = nbe::eval(&self.env, &ctx.vals, &inst_term);
                     hole_sols[h_id] = Some(inst_val);
@@ -2254,17 +2283,26 @@ impl ElabState {
             let (arg_t, arg_v) = match slot {
                 ArgSlot::Hole(h_id) => {
                     let sol = hole_sols[h_id].clone().ok_or_else(|| {
+                        let ty_desc = if contains_hole(&hole_types[h_id], hole_base) {
+                            "<unresolved type>".to_string()
+                        } else {
+                            nbe::quote(&self.env, ctx.lvl(), &hole_types[h_id]).pretty(&ctx.names)
+                        };
                         ElabError::new(
                             format!(
-                                "could not infer implicit argument #{} of type `{}`",
-                                h_id + 1,
-                                nbe::quote(&self.env, ctx.lvl(), &hole_types[h_id])
-                                    .pretty(&ctx.names)
+                                "could not infer implicit argument #{} of type `{ty_desc}`",
+                                h_id + 1
                             ),
                             span,
                         )
                     })?;
                     let sol_resolved = subst_holes(&self.env, &sol, hole_base, &hole_sols);
+                    if contains_hole(&sol_resolved, hole_base) {
+                        return Err(ElabError::new(
+                            format!("implicit argument #{} still contains unresolved holes", h_id + 1),
+                            span,
+                        ));
+                    }
                     let t = nbe::quote(&self.env, ctx.lvl(), &sol_resolved);
                     (t, sol_resolved)
                 }

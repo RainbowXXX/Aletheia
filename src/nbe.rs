@@ -340,12 +340,12 @@ impl Val {
 pub fn eval(genv: &Environment, venv: &[Rc<Val>], term: &Term) -> Rc<Val> {
     match term {
         Term::Var(ix) => {
-            if *ix < venv.len() {
-                venv[venv.len() - 1 - *ix].clone()
-            } else {
-                // Unbound variable (should not happen in well-scoped terms)
-                Val::var(0)
-            }
+            assert!(
+                *ix < venv.len(),
+                "NbE eval: de Bruijn index #{ix} out of scope (env len {})",
+                venv.len()
+            );
+            venv[venv.len() - 1 - *ix].clone()
         }
         Term::Const(name, levels) => eval_const(genv, name, levels),
         Term::Sort(s) => Rc::new(Val::Sort(s.clone())),
@@ -1339,6 +1339,18 @@ pub fn eval_obs_eq(
     }
 }
 
+/// Join two sorts under universe cumulativity:
+/// - `(SProp, SProp) => Some(SProp)`
+/// - `(Type u, Type v) => Some(Type (max u v))`
+/// - `SProp` vs `Type _` => `None` (strictly disjoint!)
+fn join_sorts(s1: &Sort, s2: &Sort) -> Option<Sort> {
+    match (s1, s2) {
+        (Sort::SProp, Sort::SProp) => Some(Sort::SProp),
+        (Sort::Type(u), Sort::Type(v)) => Some(Sort::Type(Level::max(u.clone(), v.clone()))),
+        _ => None,
+    }
+}
+
 fn eval_obs_eq_type(
     genv: &Environment,
     level: &Rc<Level>,
@@ -1370,10 +1382,10 @@ fn eval_obs_eq_type(
                 ..
             },
         ) => {
-            if ds1 != ds2 || cs1 != cs2 {
+            let (Some(ds), Some(cs)) = (join_sorts(ds1, ds2), join_sorts(cs1, cs2)) else {
                 return Rc::new(Val::EmptyS);
-            }
-            match ds1 {
+            };
+            match ds {
                 Sort::SProp => {
                     let eq_dom = eval_obs_eq(
                         genv,
@@ -1388,7 +1400,7 @@ fn eval_obs_eq_type(
                         snd_sort: Sort::SProp,
                         fst: eq_dom,
                         snd: Closure::ObsEqTypePiSPropOuter {
-                            cod_sort: cs1.clone(),
+                            cod_sort: cs,
                             cod1: Box::new(cod1.clone()),
                             dom2: dom2.clone(),
                             cod2: Box::new(cod2.clone()),
@@ -1409,8 +1421,8 @@ fn eval_obs_eq_type(
                         snd_sort: Sort::SProp,
                         fst: eq_dom,
                         snd: Closure::ObsEqTypePiOuter {
-                            dom_level: dom_lvl.clone(),
-                            cod_sort: cs1.clone(),
+                            dom_level: dom_lvl,
+                            cod_sort: cs,
                             dom1: dom1.clone(),
                             cod1: Box::new(cod1.clone()),
                             dom2: dom2.clone(),
@@ -1436,10 +1448,10 @@ fn eval_obs_eq_type(
                 ..
             },
         ) => {
-            if fs1 != fs2 || ss1 != ss2 {
+            let (Some(fs), Some(ss)) = (join_sorts(fs1, fs2), join_sorts(ss1, ss2)) else {
                 return Rc::new(Val::EmptyS);
-            }
-            match fs1 {
+            };
+            match fs {
                 Sort::SProp => {
                     let eq_fst = eval_obs_eq(
                         genv,
@@ -1454,7 +1466,7 @@ fn eval_obs_eq_type(
                         snd_sort: Sort::SProp,
                         fst: eq_fst,
                         snd: Closure::ObsEqTypeSigmaSPropOuter {
-                            snd_sort: ss1.clone(),
+                            snd_sort: ss,
                             fst1: fst1.clone(),
                             snd1: Box::new(snd1.clone()),
                             snd2: Box::new(snd2.clone()),
@@ -1475,8 +1487,8 @@ fn eval_obs_eq_type(
                         snd_sort: Sort::SProp,
                         fst: eq_fst,
                         snd: Closure::ObsEqTypeSigmaOuter {
-                            fst_level: fst_lvl.clone(),
-                            snd_sort: ss1.clone(),
+                            fst_level: fst_lvl,
+                            snd_sort: ss,
                             fst1: fst1.clone(),
                             snd1: Box::new(snd1.clone()),
                             fst2: fst2.clone(),
@@ -1500,13 +1512,11 @@ fn eval_obs_eq_type(
                 ..
             },
         ) => {
-            if l1 != l2 {
-                return Rc::new(Val::EmptyS);
-            }
+            let ql = Level::max(l1.clone(), l2.clone());
             let eq_ty = eval_obs_eq(
                 genv,
-                &Sort::Type(Level::succ(l1.clone())),
-                Rc::new(Val::Sort(Sort::Type(l1.clone()))),
+                &Sort::Type(Level::succ(ql.clone())),
+                Rc::new(Val::Sort(Sort::Type(ql.clone()))),
                 ty1.clone(),
                 ty2.clone(),
             );
@@ -1516,7 +1526,7 @@ fn eval_obs_eq_type(
                 snd_sort: Sort::SProp,
                 fst: eq_ty,
                 snd: Closure::ObsEqTypeQuotOuter {
-                    level: l1.clone(),
+                    level: ql,
                     ty1: ty1.clone(),
                     rel1: rel1.clone(),
                     ty2: ty2.clone(),
@@ -1778,14 +1788,14 @@ pub fn eval_cast(
         (
             Val::Pi {
                 name,
-                dom_sort: Sort::Type(dom_lvl),
-                cod_sort: Sort::Type(cod_lvl),
+                dom_sort: Sort::Type(dom_lvl1),
+                cod_sort: Sort::Type(cod_lvl1),
                 dom: dom1,
                 cod: cod1,
             },
             Val::Pi {
-                dom_sort: Sort::Type(_),
-                cod_sort: Sort::Type(_),
+                dom_sort: Sort::Type(dom_lvl2),
+                cod_sort: Sort::Type(cod_lvl2),
                 dom: dom2,
                 cod: cod2,
                 ..
@@ -1794,8 +1804,8 @@ pub fn eval_cast(
             name: name.clone(),
             dom: dom2.clone(),
             body: Closure::CastPi {
-                dom_level: dom_lvl.clone(),
-                cod_level: cod_lvl.clone(),
+                dom_level: Level::max(dom_lvl1.clone(), dom_lvl2.clone()),
+                cod_level: Level::max(cod_lvl1.clone(), cod_lvl2.clone()),
                 dom1: dom1.clone(),
                 cod1: Box::new(cod1.clone()),
                 dom2: dom2.clone(),
@@ -1810,13 +1820,13 @@ pub fn eval_cast(
             Val::Pi {
                 name,
                 dom_sort: Sort::SProp,
-                cod_sort: Sort::Type(cod_lvl),
+                cod_sort: Sort::Type(cod_lvl1),
                 cod: cod1,
                 ..
             },
             Val::Pi {
                 dom_sort: Sort::SProp,
-                cod_sort: Sort::Type(_),
+                cod_sort: Sort::Type(cod_lvl2),
                 dom: dom2,
                 cod: cod2,
                 ..
@@ -1825,7 +1835,7 @@ pub fn eval_cast(
             name: name.clone(),
             dom: dom2.clone(),
             body: Closure::CastPiSProp {
-                cod_level: cod_lvl.clone(),
+                cod_level: Level::max(cod_lvl1.clone(), cod_lvl2.clone()),
                 cod1: Box::new(cod1.clone()),
                 cod2: Box::new(cod2.clone()),
                 eq,
@@ -1836,29 +1846,31 @@ pub fn eval_cast(
         // Pairs (`Type × Type`): `cast (Σ A B) (Σ A' B') e p  ⟶  (cast A A' e.1 p.1, cast B B' (e.2 p.1) p.2)`
         (
             Val::Sigma {
-                fst_sort: Sort::Type(fst_lvl),
-                snd_sort: Sort::Type(snd_lvl),
+                fst_sort: Sort::Type(fst_lvl1),
+                snd_sort: Sort::Type(snd_lvl1),
                 fst: fst1,
                 snd: snd1,
                 ..
             },
             Val::Sigma {
-                fst_sort: Sort::Type(_),
-                snd_sort: Sort::Type(_),
+                fst_sort: Sort::Type(fst_lvl2),
+                snd_sort: Sort::Type(snd_lvl2),
                 fst: fst2,
                 snd: snd2,
                 ..
             },
         ) => {
+            let fst_lvl = Level::max(fst_lvl1.clone(), fst_lvl2.clone());
+            let snd_lvl = Level::max(snd_lvl1.clone(), snd_lvl2.clone());
             let p1 = proj_fst(val.clone());
             let p2 = proj_snd(val);
             let eq1 = proj_fst(eq.clone());
             let eq2_fn = proj_snd(eq);
-            let new_p1 = eval_cast(genv, fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
+            let new_p1 = eval_cast(genv, &fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
             let b1 = apply_closure(genv, snd1, p1.clone());
             let b2 = apply_closure(genv, snd2, new_p1.clone());
             let eq2 = apply(genv, eq2_fn, p1);
-            let new_p2 = eval_cast(genv, snd_lvl, b1, b2, eq2, p2);
+            let new_p2 = eval_cast(genv, &snd_lvl, b1, b2, eq2, p2);
             Rc::new(Val::Pair {
                 fst: new_p1,
                 snd: new_p2,
@@ -1870,23 +1882,24 @@ pub fn eval_cast(
         // `cast {x:A // P x} {x:B // Q x} e p  ⟶  ⟨cast A B e.1 p.1, (e.2 p.1).1 p.2⟩`
         (
             Val::Sigma {
-                fst_sort: Sort::Type(fst_lvl),
+                fst_sort: Sort::Type(fst_lvl1),
                 snd_sort: Sort::SProp,
                 fst: fst1,
                 ..
             },
             Val::Sigma {
-                fst_sort: Sort::Type(_),
+                fst_sort: Sort::Type(fst_lvl2),
                 snd_sort: Sort::SProp,
                 fst: fst2,
                 ..
             },
         ) => {
+            let fst_lvl = Level::max(fst_lvl1.clone(), fst_lvl2.clone());
             let p1 = proj_fst(val.clone());
             let p2 = proj_snd(val);
             let eq1 = proj_fst(eq.clone());
             let eq2_fn = proj_snd(eq);
-            let new_p1 = eval_cast(genv, fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
+            let new_p1 = eval_cast(genv, &fst_lvl, fst1.clone(), fst2.clone(), eq1, p1.clone());
             let eq2 = apply(genv, eq2_fn, p1);
             let new_p2 = apply(genv, proj_fst(eq2), p2);
             Rc::new(Val::Pair {
@@ -1901,17 +1914,18 @@ pub fn eval_cast(
         (
             Val::Sigma {
                 fst_sort: Sort::SProp,
-                snd_sort: Sort::Type(snd_lvl),
+                snd_sort: Sort::Type(snd_lvl1),
                 snd: snd1,
                 ..
             },
             Val::Sigma {
                 fst_sort: Sort::SProp,
-                snd_sort: Sort::Type(_),
+                snd_sort: Sort::Type(snd_lvl2),
                 snd: snd2,
                 ..
             },
         ) => {
+            let snd_lvl = Level::max(snd_lvl1.clone(), snd_lvl2.clone());
             let p1 = proj_fst(val.clone());
             let p2 = proj_snd(val);
             let eq1 = proj_fst(eq.clone());
@@ -1920,7 +1934,7 @@ pub fn eval_cast(
             let b1 = apply_closure(genv, snd1, p1.clone());
             let b2 = apply_closure(genv, snd2, new_p1.clone());
             let eq2 = apply(genv, eq2_fn, p1);
-            let new_p2 = eval_cast(genv, snd_lvl, b1, b2, eq2, p2);
+            let new_p2 = eval_cast(genv, &snd_lvl, b1, b2, eq2, p2);
             Rc::new(Val::Pair {
                 fst: new_p1,
                 snd: new_p2,
@@ -1931,20 +1945,21 @@ pub fn eval_cast(
         // Quotients: `cast (Quot A R) (Quot A' R') e ⟦a⟧  ⟶  ⟦cast A A' e.1 a⟧`
         (
             Val::Quot {
-                level: ql, ty: ty1, ..
+                level: ql1, ty: ty1, ..
             },
             Val::Quot {
+                level: ql2,
                 ty: ty2,
                 rel: rel2,
                 equiv: equiv2,
-                ..
             },
         ) => {
             if let Val::QuotMk { val: a, .. } = val.as_ref() {
+                let ql = Level::max(ql1.clone(), ql2.clone());
                 let eq_ty = proj_fst(eq);
-                let new_a = eval_cast(genv, ql, ty1.clone(), ty2.clone(), eq_ty, a.clone());
+                let new_a = eval_cast(genv, &ql, ty1.clone(), ty2.clone(), eq_ty, a.clone());
                 return Rc::new(Val::QuotMk {
-                    level: ql.clone(),
+                    level: ql2.clone(),
                     ty: ty2.clone(),
                     rel: rel2.clone(),
                     equiv: equiv2.clone(),
@@ -2229,7 +2244,13 @@ pub fn quote(genv: &Environment, lvl: Lvl, val: &Val) -> Rc<Term> {
 
 fn quote_neutral(genv: &Environment, lvl: Lvl, neu: &Neutral) -> Rc<Term> {
     match neu {
-        Neutral::Var(l) => Term::var(lvl.saturating_sub(*l + 1)),
+        Neutral::Var(l) => {
+            assert!(
+                lvl > *l,
+                "NbE quote: de Bruijn level {l} out of scope (current lvl {lvl})"
+            );
+            Term::var(lvl - *l - 1)
+        }
         Neutral::Const(n, ls) => Term::cnst(n.clone(), ls.clone()),
         Neutral::App(f, a) => Term::app(quote_neutral(genv, lvl, f), quote(genv, lvl, a)),
         Neutral::Fst(p) => Rc::new(Term::Fst(quote_neutral(genv, lvl, p))),
@@ -2353,66 +2374,103 @@ pub fn is_sprop_type(genv: &Environment, var_types: &[Rc<Val>], ty: &Val) -> boo
     }
 }
 
-fn neutral_is_sprop_type(genv: &Environment, var_types: &[Rc<Val>], n: &Neutral) -> bool {
+/// Infer the exact semantic type of ANY neutral value `n` in `var_types`.
+/// Covers all 13 `Neutral` variants (including `Fst`, `Snd`, `IndRec`, `QuotRec`, `Cast`, and
+/// dependent `App` using the REAL argument `a`!).
+pub fn infer_neutral_ty(
+    genv: &Environment,
+    var_types: &[Rc<Val>],
+    n: &Neutral,
+) -> Option<Rc<Val>> {
     match n {
-        Neutral::ObsEq { .. } => true,
-        Neutral::Var(lvl) => {
-            if let Some(t) = var_types.get(*lvl) {
-                matches!(t.as_ref(), Val::Sort(Sort::SProp))
-            } else {
-                false
+        Neutral::Var(lvl) => var_types.get(*lvl).cloned(),
+        Neutral::Const(name, levels) => {
+            let entry = genv.get(name)?;
+            let (univ_params, ty) = match entry {
+                DeclEntry::Def {
+                    univ_params, ty, ..
+                } => (univ_params.clone(), ty.clone()),
+                DeclEntry::Axiom {
+                    univ_params, ty, ..
+                } => (univ_params.clone(), ty.clone()),
+                DeclEntry::Inductive(ind) => {
+                    let (t, _) = Environment::ind_type(ind);
+                    (ind.univ_params.clone(), t)
+                }
+                DeclEntry::Ctor {
+                    univ_params, ty, ..
+                } => (univ_params.clone(), ty.clone()),
+            };
+            if univ_params.len() != levels.len() {
+                return None;
+            }
+            let lmap: BTreeMap<String, Rc<Level>> = univ_params
+                .into_iter()
+                .zip(levels.iter().cloned())
+                .collect();
+            Some(eval(genv, &[], &ty.subst_levels(&lmap)))
+        }
+        Neutral::App(f, a) => {
+            let f_ty = infer_neutral_ty(genv, var_types, f)?;
+            match f_ty.as_ref() {
+                Val::Pi { cod, .. } => Some(apply_closure(genv, cod, a.clone())),
+                _ => None,
             }
         }
-        Neutral::Const(name, _) => match genv.get(name) {
-            Some(DeclEntry::Axiom { ty, .. }) | Some(DeclEntry::Def { ty, .. }) => {
-                let tv = eval(genv, &[], ty);
-                matches!(tv.as_ref(), Val::Sort(Sort::SProp))
+        Neutral::Fst(p) => {
+            let p_ty = infer_neutral_ty(genv, var_types, p)?;
+            match p_ty.as_ref() {
+                Val::Sigma { fst, .. } => Some(fst.clone()),
+                _ => None,
             }
-            _ => false,
-        },
-        Neutral::App(f, _) => {
-            // Check codomain sort of `f`'s type if possible
-            neutral_app_returns_sprop(genv, var_types, f)
         }
-        _ => false,
+        Neutral::Snd(p) => {
+            let p_ty = infer_neutral_ty(genv, var_types, p)?;
+            match p_ty.as_ref() {
+                Val::Sigma { snd, .. } => {
+                    let p1 = Val::neu(Neutral::Fst(p.clone()));
+                    Some(apply_closure(genv, snd, p1))
+                }
+                _ => None,
+            }
+        }
+        Neutral::Exfalso { target_ty, .. } => Some(target_ty.clone()),
+        Neutral::ObsEq { .. } => Some(Rc::new(Val::Sort(Sort::SProp))),
+        Neutral::Refl { ty_sort, ty, val } => Some(eval_obs_eq(
+            genv,
+            ty_sort,
+            ty.clone(),
+            val.clone(),
+            val.clone(),
+        )),
+        Neutral::SubstS { motive, rhs, .. } => Some(apply(genv, motive.clone(), rhs.clone())),
+        Neutral::Cast { to, .. } => Some(to.clone()),
+        Neutral::CastRefl {
+            level,
+            ty,
+            eq,
+            val,
+        } => {
+            let casted = eval_cast(genv, level, ty.clone(), ty.clone(), eq.clone(), val.clone());
+            Some(eval_obs_eq(
+                genv,
+                &Sort::Type(level.clone()),
+                ty.clone(),
+                casted,
+                val.clone(),
+            ))
+        }
+        Neutral::QuotRec { motive, scrut, .. } | Neutral::IndRec { motive, scrut, .. } => {
+            Some(apply(genv, motive.clone(), Rc::new(Val::Neutral(scrut.clone()))))
+        }
     }
 }
 
-fn neutral_app_returns_sprop(genv: &Environment, var_types: &[Rc<Val>], n: &Neutral) -> bool {
-    let mut head = n;
-    let mut nargs = 1usize;
-    while let Neutral::App(f, _) = head {
-        head = f;
-        nargs += 1;
-    }
-    let head_ty = match head {
-        Neutral::Var(lvl) => var_types.get(*lvl).cloned(),
-        Neutral::Const(name, levels) => match genv.get(name) {
-            Some(DeclEntry::Axiom { univ_params, ty, .. })
-            | Some(DeclEntry::Def { univ_params, ty, .. }) => {
-                let lmap: BTreeMap<String, Rc<Level>> = univ_params
-                    .iter()
-                    .cloned()
-                    .zip(levels.iter().cloned())
-                    .collect();
-                Some(eval(genv, &[], &ty.subst_levels(&lmap)))
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(mut ty) = head_ty else {
-        return false;
-    };
-    for _ in 0..nargs {
-        match ty.as_ref() {
-            Val::Pi { cod, .. } => {
-                ty = apply_closure(genv, cod, Val::var(var_types.len()));
-            }
-            _ => return false,
-        }
-    }
-    matches!(ty.as_ref(), Val::Sort(Sort::SProp))
+fn neutral_is_sprop_type(genv: &Environment, var_types: &[Rc<Val>], n: &Neutral) -> bool {
+    matches!(
+        infer_neutral_ty(genv, var_types, n).as_deref(),
+        Some(Val::Sort(Sort::SProp))
+    )
 }
 
 /// Type-directed conversion checking with **definitional `SProp` proof irrelevance** and **η-conversion**.
@@ -2501,14 +2559,9 @@ pub fn conv_val(
                 ..
             },
         ) => {
-            if ds1 != ds2 {
-                return false;
-            }
-            if allow_cumul {
-                if !cs1.leq(cs2) {
-                    return false;
-                }
-            } else if cs1 != cs2 {
+            // `SProp` vs `Type` is strictly disjoint; `Type u` vs `Type v` is governed by
+            // conversion/cumulativity on the actual domain & codomain types `d1/d2`, `b1/b2`!
+            if ds1.is_sprop() != ds2.is_sprop() || cs1.is_sprop() != cs2.is_sprop() {
                 return false;
             }
             if !conv_val(genv, lvl, var_types, d1, d2, false) {
@@ -2554,10 +2607,10 @@ pub fn conv_val(
                 ..
             },
         ) => {
-            if fs1 != fs2 || ss1 != ss2 {
+            if fs1.is_sprop() != fs2.is_sprop() || ss1.is_sprop() != ss2.is_sprop() {
                 return false;
             }
-            if !conv_val(genv, lvl, var_types, f1, f2, false) {
+            if !conv_val(genv, lvl, var_types, f1, f2, allow_cumul) {
                 return false;
             }
             let x = Val::var(lvl);
@@ -2565,7 +2618,7 @@ pub fn conv_val(
             let b2 = apply_closure(genv, s2, x);
             let mut next_types = var_types.to_vec();
             next_types.push(f1.clone());
-            conv_val(genv, lvl + 1, &next_types, &b1, &b2, false)
+            conv_val(genv, lvl + 1, &next_types, &b1, &b2, allow_cumul)
         }
         (
             Val::Pair {
@@ -2603,8 +2656,9 @@ pub fn conv_val(
             },
         ) => {
             // Note: `equiv` lives in `SProp`, so it is proof-irrelevant!
-            l1 == l2
-                && conv_val(genv, lvl, var_types, t1, t2, false)
+            let lvl_ok = if allow_cumul { l1.leq(l2) } else { l1 == l2 };
+            lvl_ok
+                && conv_val(genv, lvl, var_types, t1, t2, allow_cumul)
                 && conv_val(genv, lvl, var_types, r1, r2, false)
         }
         (
@@ -2636,15 +2690,7 @@ pub fn conv_val(
                 levels: ls2,
                 params: p2,
             },
-        ) => {
-            n1 == n2
-                && ls1 == ls2
-                && p1.len() == p2.len()
-                && p1
-                    .iter()
-                    .zip(p2.iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
-        }
+        ) => n1 == n2 && ls1 == ls2 && conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2),
         (
             Val::PartialInd {
                 name: n1,
@@ -2658,15 +2704,7 @@ pub fn conv_val(
                 args: a2,
                 ..
             },
-        ) => {
-            n1 == n2
-                && ls1 == ls2
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2.iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
-        }
+        ) => n1 == n2 && ls1 == ls2 && conv_ind_params(genv, lvl, var_types, n1, ls1, a1, a2),
         (
             Val::Ctor {
                 ind_name: n1,
@@ -2686,11 +2724,7 @@ pub fn conv_val(
             if n1 != n2 || c1 != c2 || ls1 != ls2 || p1.len() != p2.len() || f1.len() != f2.len() {
                 return false;
             }
-            if !p1
-                .iter()
-                .zip(p2.iter())
-                .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
-            {
+            if !conv_ind_params(genv, lvl, var_types, n1, ls1, p1, p2) {
                 return false;
             }
             // Check fields with SProp proof irrelevance for proposition fields!
@@ -2727,6 +2761,7 @@ pub fn conv_val(
                 ind_name: n1,
                 ctor_idx: c1,
                 levels: ls1,
+                n_params,
                 args: a1,
                 ..
             },
@@ -2738,17 +2773,87 @@ pub fn conv_val(
                 ..
             },
         ) => {
-            n1 == n2
-                && c1 == c2
-                && ls1 == ls2
-                && a1.len() == a2.len()
-                && a1
+            if n1 != n2 || c1 != c2 || ls1 != ls2 || a1.len() != a2.len() {
+                return false;
+            }
+            let p_len = (*n_params).min(a1.len());
+            if !conv_ind_params(genv, lvl, var_types, n1, ls1, &a1[..p_len], &a2[..p_len]) {
+                return false;
+            }
+            if a1.len() <= p_len {
+                return true;
+            }
+            if let Some(ind) = genv.get_inductive(n1) {
+                let ctor = &ind.ctors[*c1];
+                let lmap: BTreeMap<String, Rc<Level>> = ind
+                    .univ_params
                     .iter()
-                    .zip(a2.iter())
+                    .cloned()
+                    .zip(ls1.iter().cloned())
+                    .collect();
+                let mut fenv = a1[..p_len].to_vec();
+                for (fi, (x, y)) in a1[p_len..].iter().zip(a2[p_len..].iter()).enumerate() {
+                    let field = &ctor.fields[fi];
+                    if field.sort.subst(&lmap).is_sprop() {
+                        fenv.push(x.clone());
+                        continue;
+                    }
+                    let fty = eval(genv, &fenv, &field.ty.subst_levels(&lmap));
+                    if !conv_typed(genv, lvl, var_types, &fty, x, y) {
+                        return false;
+                    }
+                    fenv.push(x.clone());
+                }
+                true
+            } else {
+                a1[p_len..]
+                    .iter()
+                    .zip(a2[p_len..].iter())
                     .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+            }
         }
         (Val::Neutral(n1), Val::Neutral(n2)) => conv_neutral(genv, lvl, var_types, n1, n2),
         _ => false,
+    }
+}
+
+/// Type-directed comparison of inductive type parameters (respects `SProp` parameter proof irrelevance!).
+fn conv_ind_params(
+    genv: &Environment,
+    lvl: Lvl,
+    var_types: &[Rc<Val>],
+    ind_name: &str,
+    levels: &[Rc<Level>],
+    p1: &[Rc<Val>],
+    p2: &[Rc<Val>],
+) -> bool {
+    if p1.len() != p2.len() {
+        return false;
+    }
+    if let Some(ind) = genv.get_inductive(ind_name) {
+        let lmap: BTreeMap<String, Rc<Level>> = ind
+            .univ_params
+            .iter()
+            .cloned()
+            .zip(levels.iter().cloned())
+            .collect();
+        let mut penv = Vec::with_capacity(p1.len());
+        for (i, param) in ind.params.iter().enumerate().take(p1.len()) {
+            if param.sort.subst(&lmap).is_sprop() {
+                penv.push(p1[i].clone());
+                continue;
+            }
+            let pty = eval(genv, &penv, &param.ty.subst_levels(&lmap));
+            if !conv_typed(genv, lvl, var_types, &pty, &p1[i], &p2[i]) {
+                return false;
+            }
+            penv.push(p1[i].clone());
+        }
+        true
+    } else {
+        p1.iter()
+            .zip(p2.iter())
+            .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
     }
 }
 
@@ -2763,8 +2868,16 @@ fn conv_neutral(
         (Neutral::Var(l1), Neutral::Var(l2)) => l1 == l2,
         (Neutral::Const(c1, ls1), Neutral::Const(c2, ls2)) => c1 == c2 && ls1 == ls2,
         (Neutral::App(f1, a1), Neutral::App(f2, a2)) => {
-            conv_neutral(genv, lvl, var_types, f1, f2)
-                && conv_val(genv, lvl, var_types, a1, a2, false)
+            if !conv_neutral(genv, lvl, var_types, f1, f2) {
+                return false;
+            }
+            // Type-directed argument comparison: if the domain is `SProp`, proof irrelevance applies!
+            if let Some(f_ty) = infer_neutral_ty(genv, var_types, f1) {
+                if let Val::Pi { dom, .. } = f_ty.as_ref() {
+                    return conv_typed(genv, lvl, var_types, dom, a1, a2);
+                }
+            }
+            conv_val(genv, lvl, var_types, a1, a2, false)
         }
         (Neutral::Fst(p1), Neutral::Fst(p2)) | (Neutral::Snd(p1), Neutral::Snd(p2)) => {
             conv_neutral(genv, lvl, var_types, p1, p2)
@@ -2790,7 +2903,7 @@ fn conv_neutral(
                 rhs: r2,
             },
         ) => {
-            s1 == s2
+            s1.is_sprop() == s2.is_sprop()
                 && conv_val(genv, lvl, var_types, t1, t2, false)
                 && conv_typed(genv, lvl, var_types, t1, l1, l2)
                 && conv_typed(genv, lvl, var_types, t1, r1, r2)
@@ -2846,42 +2959,104 @@ fn conv_neutral(
             Neutral::IndRec {
                 ind_name: i1,
                 levels: ls1,
+                motive_sort: ms1,
                 params: p1,
                 motive: m1,
                 branches: b1,
                 scrut: s1,
-                ..
             },
             Neutral::IndRec {
                 ind_name: i2,
                 levels: ls2,
+                motive_sort: ms2,
                 params: p2,
                 motive: m2,
                 branches: b2,
                 scrut: s2,
+            },
+        ) => {
+            if i1 != i2 || ls1 != ls2 || b1.len() != b2.len() {
+                return false;
+            }
+            if ms1.is_sprop() != ms2.is_sprop() {
+                return false;
+            }
+            if !conv_ind_params(genv, lvl, var_types, i1, ls1, p1, p2) {
+                return false;
+            }
+            if !conv_val(genv, lvl, var_types, m1, m2, false)
+                || !conv_neutral(genv, lvl, var_types, s1, s2)
+            {
+                return false;
+            }
+            // If motive lands in `SProp`, all branches return `SProp` values -> proof-irrelevant!
+            if ms1.is_sprop() {
+                return true;
+            }
+            b1.iter()
+                .zip(b2.iter())
+                .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+        }
+        // Strict structural comparison for proof neutrals when compared untyped
+        // (under typed conversion `conv_typed`, `is_sprop_type` already short-circuits!).
+        (
+            Neutral::Refl {
+                ty_sort: s1,
+                ty: t1,
+                val: v1,
+            },
+            Neutral::Refl {
+                ty_sort: s2,
+                ty: t2,
+                val: v2,
+            },
+        ) => {
+            s1.is_sprop() == s2.is_sprop()
+                && conv_val(genv, lvl, var_types, t1, t2, false)
+                && conv_typed(genv, lvl, var_types, t1, v1, v2)
+        }
+        (
+            Neutral::SubstS {
+                ty_sort: s1,
+                ty: t1,
+                motive: m1,
+                lhs: l1,
+                rhs: r1,
+                ..
+            },
+            Neutral::SubstS {
+                ty_sort: s2,
+                ty: t2,
+                motive: m2,
+                lhs: l2,
+                rhs: r2,
                 ..
             },
         ) => {
-            i1 == i2
-                && ls1 == ls2
-                && p1.len() == p2.len()
-                && b1.len() == b2.len()
-                && p1
-                    .iter()
-                    .zip(p2.iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
+            s1.is_sprop() == s2.is_sprop()
+                && conv_val(genv, lvl, var_types, t1, t2, false)
                 && conv_val(genv, lvl, var_types, m1, m2, false)
-                && b1
-                    .iter()
-                    .zip(b2.iter())
-                    .all(|(a, b)| conv_val(genv, lvl, var_types, a, b, false))
-                && conv_neutral(genv, lvl, var_types, s1, s2)
+                && conv_typed(genv, lvl, var_types, t1, l1, l2)
+                && conv_typed(genv, lvl, var_types, t1, r1, r2)
         }
-        // SProp proof terms (`Refl`, `SubstS`, `CastRefl`) are only compared here if untyped;
-        // under typed conversion `is_sprop_type` already returned `true`.
-        (Neutral::Refl { .. }, Neutral::Refl { .. })
-        | (Neutral::SubstS { .. }, Neutral::SubstS { .. })
-        | (Neutral::CastRefl { .. }, Neutral::CastRefl { .. }) => true,
+        (
+            Neutral::CastRefl {
+                level: l1,
+                ty: t1,
+                val: v1,
+                ..
+            },
+            Neutral::CastRefl {
+                level: l2,
+                ty: t2,
+                val: v2,
+                ..
+            },
+        ) => {
+            l1 == l2
+                && conv_val(genv, lvl, var_types, t1, t2, false)
+                && conv_typed(genv, lvl, var_types, t1, v1, v2)
+        }
         _ => false,
     }
 }

@@ -1,0 +1,492 @@
+use std::rc::Rc;
+
+use aletheia::core::{CtorDecl, Environment, FieldDecl, InductiveDecl, ParamDecl, RecShape, Term};
+use aletheia::kernel::{self, LocalCtx};
+use aletheia::level::{Level, Sort};
+use aletheia::nbe::{self, Neutral, Val};
+
+fn env_with_nat_and_bool() -> Environment {
+    let mut env = Environment::new();
+    let nat = InductiveDecl {
+        name: "Nat".to_string(),
+        univ_params: vec![],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![
+            CtorDecl {
+                name: "Nat.zero".to_string(),
+                fields: vec![],
+            },
+            CtorDecl {
+                name: "Nat.succ".to_string(),
+                fields: vec![FieldDecl {
+                    name: "n".to_string(),
+                    ty: Term::cnst("Nat", vec![]),
+                    sort: Sort::type0(),
+                    rec_shape: RecShape::Rec(vec![]),
+                }],
+            },
+        ],
+    };
+    kernel::add_inductive(&mut env, nat).expect("Nat should register");
+
+    let bool_ind = InductiveDecl {
+        name: "Bool".to_string(),
+        univ_params: vec![],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![
+            CtorDecl {
+                name: "Bool.false".to_string(),
+                fields: vec![],
+            },
+            CtorDecl {
+                name: "Bool.true".to_string(),
+                fields: vec![],
+            },
+        ],
+    };
+    kernel::add_inductive(&mut env, bool_ind).expect("Bool should register");
+    env
+}
+
+/// 1. Cumulativity + OTT `eval_obs_eq_type`:
+///    `Nat →_{Type 0} Nat` and `Nat →_{Type 1} Nat` are the SAME function type lifted into `Type 1`.
+///    Their observational equality in `Type 1` MUST NOT reduce to `⊥_s` (it must be inhabited by `refl`)!
+#[test]
+fn whitebox_cumulativity_pi_and_sigma_obseq_consistent() {
+    let mut env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+
+    let pi_lvl0 = Term::pi("_", Sort::type0(), Sort::type0(), nat.clone(), nat.clone());
+    let pi_lvl1 = Term::pi(
+        "_",
+        Sort::Type(Level::one()),
+        Sort::Type(Level::one()),
+        nat.clone(),
+        nat.clone(),
+    );
+
+    // Check `pi_lvl0 ~[Type 1] pi_lvl1` is provable by `refl` (and NOT `⊥_s`)!
+    let eq_ty = Rc::new(Term::ObsEq {
+        ty_sort: Sort::Type(Level::from_usize(2)),
+        ty: Term::sort(Sort::Type(Level::one())),
+        lhs: pi_lvl0.clone(),
+        rhs: pi_lvl1.clone(),
+    });
+    let eq_val = nbe::eval(&env, &[], &eq_ty);
+    assert!(
+        !matches!(eq_val.as_ref(), Val::EmptyS),
+        "cumulatively lifted Pi types must NOT reduce to ⊥_s!"
+    );
+
+    let proof = Rc::new(Term::Refl {
+        ty_sort: Sort::Type(Level::from_usize(2)),
+        ty: Term::sort(Sort::Type(Level::one())),
+        val: pi_lvl0,
+    });
+    kernel::add_def(
+        &mut env,
+        "pi_cumul_eq".to_string(),
+        vec![],
+        eq_ty,
+        proof,
+        true,
+        false,
+    )
+    .expect("cumulatively lifted Pi observational equality should verify");
+
+    // Also verify `Sigma` cumulativity: `Σ (_ : Type 0), Nat <= Σ (_ : Type 1), Nat`!
+    let sig0 = Term::sigma(
+        "_",
+        Sort::Type(Level::one()),
+        Sort::type0(),
+        Term::sort(Sort::type0()),
+        nat.clone(),
+    );
+    let sig1 = Term::sigma(
+        "_",
+        Sort::Type(Level::from_usize(2)),
+        Sort::type0(),
+        Term::sort(Sort::Type(Level::one())),
+        nat,
+    );
+    let v0 = nbe::eval(&env, &[], &sig0);
+    let v1 = nbe::eval(&env, &[], &sig1);
+    assert!(
+        nbe::conv_subtype(&env, 0, &[], &v0, &v1),
+        "Sigma should be covariant under cumulativity"
+    );
+}
+
+/// 2. Typed `Neutral::App` conversion:
+///    For `f : ∀ (P : SProp) (h : P), Nat`, given two distinct proof variables `h1, h2 : P`,
+///    `f P h1` and `f P h2` MUST be definitionally equal (`refl`)!
+#[test]
+fn whitebox_sprop_param_function_app_irrelevance() {
+    let mut env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+
+    // axiom f : ∀ (P : SProp), P → Nat
+    let f_ty = Term::pi(
+        "P",
+        Sort::type0(),
+        Sort::type0(),
+        Term::sort(Sort::SProp),
+        Term::pi("h", Sort::SProp, Sort::type0(), Term::var(0), nat.clone()),
+    );
+    kernel::add_axiom(&mut env, "f".to_string(), vec![], f_ty, false).unwrap();
+
+    // theorem f_irrel : ∀ (P : SProp) (h1 h2 : P), f P h1 ~[Nat] f P h2 := fun P h1 h2 => refl
+    let lhs = Term::apps(Term::cnst("f", vec![]), [Term::var(2), Term::var(1)]);
+    let rhs = Term::apps(Term::cnst("f", vec![]), [Term::var(2), Term::var(0)]);
+    let thm_ty = Term::pi(
+        "P",
+        Sort::type0(),
+        Sort::SProp,
+        Term::sort(Sort::SProp),
+        Term::pi(
+            "h1",
+            Sort::SProp,
+            Sort::SProp,
+            Term::var(0),
+            Term::pi(
+                "h2",
+                Sort::SProp,
+                Sort::SProp,
+                Term::var(1),
+                Rc::new(Term::ObsEq {
+                    ty_sort: Sort::type0(),
+                    ty: nat.clone(),
+                    lhs: lhs.clone(),
+                    rhs,
+                }),
+            ),
+        ),
+    );
+    let thm_body = Term::lam(
+        "P",
+        Term::sort(Sort::SProp),
+        Term::lam(
+            "h1",
+            Term::var(0),
+            Term::lam(
+                "h2",
+                Term::var(1),
+                Rc::new(Term::Refl {
+                    ty_sort: Sort::type0(),
+                    ty: nat,
+                    val: lhs,
+                }),
+            ),
+        ),
+    );
+    kernel::add_def(
+        &mut env,
+        "f_irrel".to_string(),
+        vec![],
+        thm_ty,
+        thm_body,
+        true,
+        false,
+    )
+    .expect("f P h1 ~ f P h2 must hold definitionally via typed Neutral::App conversion");
+}
+
+/// 3. Typed inductive parameter conversion:
+///    For `inductive Guarded (P : SProp) (h : P) : Type | mk (n : Nat)`,
+///    `Guarded P h1` and `Guarded P h2` MUST be definitionally equal,
+///    and `Guarded.mk P h1 0` ≡ `Guarded.mk P h2 0`!
+#[test]
+fn whitebox_sprop_param_inductive_irrelevance() {
+    let mut env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+
+    let guarded = InductiveDecl {
+        name: "Guarded".to_string(),
+        univ_params: vec![],
+        params: vec![
+            ParamDecl {
+                name: "P".to_string(),
+                ty: Term::sort(Sort::SProp),
+                sort: Sort::type0(),
+            },
+            ParamDecl {
+                name: "h".to_string(),
+                ty: Term::var(0),
+                sort: Sort::SProp,
+            },
+        ],
+        sort: Sort::type0(),
+        ctors: vec![CtorDecl {
+            name: "Guarded.mk".to_string(),
+            fields: vec![FieldDecl {
+                name: "n".to_string(),
+                ty: nat.clone(),
+                sort: Sort::type0(),
+                rec_shape: RecShape::NonRec,
+            }],
+        }],
+    };
+    kernel::add_inductive(&mut env, guarded).expect("Guarded inductive should register");
+
+    // Check `Guarded P h1` ≡ `Guarded P h2` and `Guarded.mk P h1 0` ≡ `Guarded.mk P h2 0`!
+    let mut ctx = LocalCtx::new();
+    ctx.push("P".to_string(), Rc::new(Val::Sort(Sort::SProp)));
+    ctx.push("h1".to_string(), Val::var(0));
+    ctx.push("h2".to_string(), Val::var(0));
+
+    let g1 = Term::apps(Term::cnst("Guarded", vec![]), [Term::var(2), Term::var(1)]);
+    let g2 = Term::apps(Term::cnst("Guarded", vec![]), [Term::var(2), Term::var(0)]);
+    let g1_v = nbe::eval(&env, &ctx.vals, &g1);
+    let g2_v = nbe::eval(&env, &ctx.vals, &g2);
+    assert!(
+        nbe::conv_val(&env, ctx.lvl(), &ctx.types, &g1_v, &g2_v, false),
+        "Guarded P h1 must be convertible to Guarded P h2"
+    );
+
+    let mk1 = Term::apps(
+        Term::cnst("Guarded.mk", vec![]),
+        [Term::var(2), Term::var(1), Term::cnst("Nat.zero", vec![])],
+    );
+    let mk2 = Term::apps(
+        Term::cnst("Guarded.mk", vec![]),
+        [Term::var(2), Term::var(0), Term::cnst("Nat.zero", vec![])],
+    );
+    let mk1_v = nbe::eval(&env, &ctx.vals, &mk1);
+    let mk2_v = nbe::eval(&env, &ctx.vals, &mk2);
+    assert!(
+        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &g1_v, &mk1_v, &mk2_v),
+        "Guarded.mk P h1 0 must be convertible to Guarded.mk P h2 0"
+    );
+}
+
+/// 4. Compound neutral `SProp` types (`Neutral::Fst`, `Neutral::IndRec`, dependent `Neutral::App`):
+///    Proof irrelevance MUST hold when an `SProp` type comes from a projection, a match (`IndRec`),
+///    or a dependent function application!
+#[test]
+fn whitebox_compound_neutral_sprop_types() {
+    let env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+    let bool_t = Term::cnst("Bool", vec![]);
+
+    // 4a. `Neutral::Fst`: `p : Σ (P : SProp), Nat`, then `p.1` is an `SProp`!
+    let mut ctx = LocalCtx::new();
+    let sig_t = Term::sigma("_", Sort::type0(), Sort::type0(), Term::sort(Sort::SProp), nat.clone());
+    let sig_v = nbe::eval(&env, &[], &sig_t);
+    ctx.push("p".to_string(), sig_v);
+    let p_fst_v = nbe::eval(&env, &ctx.vals, &Rc::new(Term::Fst(Term::var(0))));
+    assert!(
+        nbe::is_sprop_type(&env, &ctx.types, &p_fst_v),
+        "Neutral::Fst of `Σ (P : SProp), Nat` MUST be recognized as SProp"
+    );
+    ctx.push("x".to_string(), p_fst_v.clone());
+    ctx.push("y".to_string(), p_fst_v.clone());
+    assert!(
+        nbe::conv_typed(&env, ctx.lvl(), &ctx.types, &p_fst_v, &Val::var(1), &Val::var(2)),
+        "two inhabitants of `p.1 : SProp` MUST be definitionally equal"
+    );
+
+    // 4b. `Neutral::IndRec`: `b : Bool`, `P Q : SProp`, `match b with false => P | true => Q` is `SProp`!
+    let mut ctx2 = LocalCtx::new();
+    ctx2.push("P".to_string(), Rc::new(Val::Sort(Sort::SProp)));
+    ctx2.push("Q".to_string(), Rc::new(Val::Sort(Sort::SProp)));
+    ctx2.push("b".to_string(), nbe::eval(&env, &[], &bool_t));
+    let ind_rec_prop = Rc::new(Term::IndRec {
+        ind_name: "Bool".to_string(),
+        levels: vec![],
+        motive_sort: Sort::type0(),
+        params: vec![],
+        motive: Term::lam("_", bool_t.clone(), Term::sort(Sort::SProp)),
+        branches: vec![Term::var(2), Term::var(1)],
+        scrut: Term::var(0),
+    });
+    let ind_rec_v = nbe::eval(&env, &ctx2.vals, &ind_rec_prop);
+    assert!(
+        nbe::is_sprop_type(&env, &ctx2.types, &ind_rec_v),
+        "Neutral::IndRec returning SProp MUST be recognized as SProp"
+    );
+    ctx2.push("u".to_string(), ind_rec_v.clone());
+    ctx2.push("v".to_string(), ind_rec_v.clone());
+    assert!(
+        nbe::conv_typed(&env, ctx2.lvl(), &ctx2.types, &ind_rec_v, &Val::var(3), &Val::var(4)),
+        "two inhabitants of `IndRec b P Q : SProp` MUST be definitionally equal"
+    );
+
+    // 4c. Dependent `Neutral::App`: `F : ∀ (b : Bool), (if b then SProp else Type 0)`
+    //     `F Bool.true` has type `SProp` (so `is_sprop_type` = true),
+    //     while `F Bool.false` has type `Type 0` (so `is_sprop_type` = false)!
+    let mut ctx3 = LocalCtx::new();
+    let dep_cod = Rc::new(Term::IndRec {
+        ind_name: "Bool".to_string(),
+        levels: vec![],
+        motive_sort: Sort::Type(Level::one()),
+        params: vec![],
+        motive: Term::lam("_", bool_t.clone(), Term::sort(Sort::Type(Level::one()))),
+        branches: vec![Term::sort(Sort::type0()), Term::sort(Sort::SProp)],
+        scrut: Term::var(0),
+    });
+    let f_dep_ty = Term::pi("b", Sort::type0(), Sort::Type(Level::one()), bool_t, dep_cod);
+    ctx3.push("F".to_string(), nbe::eval(&env, &[], &f_dep_ty));
+    let f_true = nbe::eval(
+        &env,
+        &ctx3.vals,
+        &Term::app(Term::var(0), Term::cnst("Bool.true", vec![])),
+    );
+    let f_false = nbe::eval(
+        &env,
+        &ctx3.vals,
+        &Term::app(Term::var(0), Term::cnst("Bool.false", vec![])),
+    );
+    assert!(
+        nbe::is_sprop_type(&env, &ctx3.types, &f_true),
+        "dependent `F Bool.true` must be recognized as SProp (using real argument!)"
+    );
+    assert!(
+        !nbe::is_sprop_type(&env, &ctx3.types, &f_false),
+        "dependent `F Bool.false` must NOT be recognized as SProp"
+    );
+}
+
+/// 5. Atomic rollback of `kernel::add_inductive`:
+///    If ctor #0 is valid and ctor #1 fails validation, NEITHER the inductive NOR ctor #0 may remain in `env`!
+#[test]
+fn whitebox_add_inductive_atomic_rollback() {
+    let mut env = env_with_nat_and_bool();
+    let before_len = env.len();
+    let before_names = env.names().to_vec();
+
+    let half_bad = InductiveDecl {
+        name: "HalfBad".to_string(),
+        univ_params: vec![],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![
+            CtorDecl {
+                name: "HalfBad.good".to_string(),
+                fields: vec![],
+            },
+            CtorDecl {
+                name: "HalfBad.bad".to_string(),
+                fields: vec![FieldDecl {
+                    name: "f".to_string(),
+                    ty: Term::pi(
+                        "_",
+                        Sort::type0(),
+                        Sort::type0(),
+                        Term::cnst("HalfBad", vec![]),
+                        Term::cnst("Nat", vec![]),
+                    ),
+                    sort: Sort::type0(),
+                    rec_shape: RecShape::NonRec,
+                }],
+            },
+        ],
+    };
+
+    assert!(
+        kernel::add_inductive(&mut env, half_bad).is_err(),
+        "HalfBad must be rejected"
+    );
+    assert!(env.get("HalfBad").is_none(), "HalfBad leaked into env");
+    assert!(
+        env.get("HalfBad.good").is_none(),
+        "HalfBad.good leaked into env after ctor #1 failed!"
+    );
+    assert_eq!(env.len(), before_len);
+    assert_eq!(env.names(), before_names.as_slice());
+}
+
+/// 6. Direct white-box attack: forged `RecShape` on raw `InductiveDecl` MUST be rejected!
+#[test]
+fn whitebox_reject_forged_rec_shape() {
+    let mut env = env_with_nat_and_bool();
+
+    // Attack A: claim a recursive field is `NonRec`
+    let forged_a = InductiveDecl {
+        name: "FakeNat".to_string(),
+        univ_params: vec![],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![CtorDecl {
+            name: "FakeNat.succ".to_string(),
+            fields: vec![FieldDecl {
+                name: "n".to_string(),
+                ty: Term::cnst("FakeNat", vec![]),
+                sort: Sort::type0(),
+                rec_shape: RecShape::NonRec, // FORGED!
+            }],
+        }],
+    };
+    assert!(
+        kernel::add_inductive(&mut env, forged_a).is_err(),
+        "forged NonRec on recursive field MUST be rejected"
+    );
+
+    // Attack B: claim a non-recursive field is `Rec`
+    let forged_b = InductiveDecl {
+        name: "FakeBox".to_string(),
+        univ_params: vec![],
+        params: vec![],
+        sort: Sort::type0(),
+        ctors: vec![CtorDecl {
+            name: "FakeBox.mk".to_string(),
+            fields: vec![FieldDecl {
+                name: "n".to_string(),
+                ty: Term::cnst("Nat", vec![]),
+                sort: Sort::type0(),
+                rec_shape: RecShape::Rec(vec![]), // FORGED!
+            }],
+        }],
+    };
+    assert!(
+        kernel::add_inductive(&mut env, forged_b).is_err(),
+        "forged Rec on non-recursive field MUST be rejected"
+    );
+}
+
+/// 7. Direct white-box attack: forged `ty_sort = SProp` on `ObsEq` over `Nat` MUST be rejected!
+///    (If accepted, `0 ~[Nat] 1` would wrongly reduce to `⊤_s`!)
+#[test]
+fn whitebox_reject_forged_obseq_sprop_tag() {
+    let mut env = env_with_nat_and_bool();
+    let nat = Term::cnst("Nat", vec![]);
+    let zero = Term::cnst("Nat.zero", vec![]);
+    let one = Term::app(Term::cnst("Nat.succ", vec![]), zero.clone());
+
+    let forged_eq = Rc::new(Term::ObsEq {
+        ty_sort: Sort::SProp, // FORGED! Nat lives in Type 0, NOT SProp!
+        ty: nat,
+        lhs: zero,
+        rhs: one,
+    });
+    let res = kernel::add_def(
+        &mut env,
+        "forged_zero_eq_one".to_string(),
+        vec![],
+        forged_eq,
+        Rc::new(Term::TtS),
+        true,
+        false,
+    );
+    assert!(
+        res.is_err(),
+        "forging `ty_sort: SProp` on `Nat` ObsEq MUST be rejected by kernel"
+    );
+}
+
+/// 8. Strict bounds checking: out-of-scope de Bruijn index in `eval` MUST panic, not silently return `Var(0)`!
+#[test]
+#[should_panic(expected = "out of scope")]
+fn whitebox_strict_eval_oob_panics() {
+    let env = Environment::new();
+    let _ = nbe::eval(&env, &[], &Term::var(5));
+}
+
+/// 9. Strict bounds checking: out-of-scope de Bruijn level in `quote` MUST panic, not saturate to `Var(0)`!
+#[test]
+#[should_panic(expected = "out of scope")]
+fn whitebox_strict_quote_oob_panics() {
+    let env = Environment::new();
+    let _ = nbe::quote(&env, 1, &Val::Neutral(Rc::new(Neutral::Var(5))));
+}

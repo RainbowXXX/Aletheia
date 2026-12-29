@@ -45,7 +45,7 @@ fn cmd_check(path: &Path) {
     println!(
         "✓ Verified `{}` ({} kernel declarations)",
         path.display(),
-        elab.env.decls.len()
+        elab.env.len()
     );
 }
 
@@ -64,7 +64,7 @@ fn cmd_repl() {
                 println!(
                     "Loaded `{}` ({} declarations).",
                     p.display(),
-                    elab.env.decls.len()
+                    elab.env.len()
                 );
             }
             break;
@@ -109,8 +109,8 @@ REPL commands:
             continue;
         }
         if trimmed == ":env" {
-            println!("Kernel environment ({} entries):", elab.env.order.len());
-            for name in &elab.env.order {
+            println!("Kernel environment ({} entries):", elab.env.len());
+            for name in elab.env.names() {
                 println!("  {name}");
             }
             continue;

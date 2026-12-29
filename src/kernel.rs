@@ -916,7 +916,7 @@ pub fn add_def(
         )));
     }
 
-    genv.insert(
+    genv.insert_verified(
         name,
         DeclEntry::Def {
             univ_params,
@@ -948,7 +948,7 @@ pub fn add_axiom(
 
     let mut ctx = LocalCtx::new();
     let ty_sort = check_type(genv, &mut ctx, &ty)?;
-    genv.insert(
+    genv.insert_verified(
         name,
         DeclEntry::Axiom {
             univ_params,
@@ -960,7 +960,8 @@ pub fn add_axiom(
     Ok(())
 }
 
-/// Verify strict positivity, universe scoping, and register an `inductive` type + its constructors.
+/// Verify strict positivity, universe scoping, and atomically register an `inductive` type + its constructors.
+/// Uses an isolated working copy during validation so any failure leaves `genv` 100% unchanged!
 pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), KernelError> {
     if genv.get(&ind.name).is_some() {
         return Err(KernelError(format!(
@@ -985,7 +986,7 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
         }
     }
 
-    // 1. Check parameter telescope
+    // 1. Check parameter telescope in current verified `genv`
     let mut ctx = LocalCtx::new();
     for p in &ind.params {
         check_term_univ_scope(&ind.name, &allowed_univs, &p.ty)?;
@@ -1001,54 +1002,38 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
         ctx.push(p.name.clone(), pv);
     }
 
-    // Temporarily insert inductive header so constructor field types can refer to it.
-    let ind_rc = Rc::new(ind.clone());
-    genv.insert(ind.name.clone(), DeclEntry::Inductive(ind_rc.clone()));
+    // 2. Validate ALL constructors against an isolated clone containing the inductive header
+    let check_env = genv.clone_with_temp_inductive(ind.clone());
     let n_params = ind.params.len();
     let expected_univ_levels: Vec<Rc<Level>> = ind.univ_params.iter().map(Level::param).collect();
+    let mut pending_ctors: Vec<(String, DeclEntry)> = Vec::with_capacity(ind.ctors.len());
 
-    // 2. Check each constructor's field telescope + strict positivity + RecShape + sort containment
     for (ci, ctor) in ind.ctors.iter().enumerate() {
         let saved_len = ctx.lvl();
         for (fi, f) in ctor.fields.iter().enumerate() {
-            if let Err(e) = check_term_univ_scope(&ctor.name, &allowed_univs, &f.ty)
-                .and_then(|_| check_sort_univ_scope(&ctor.name, &allowed_univs, &f.sort))
-            {
-                genv.decls.remove(&ind.name);
-                return Err(e);
-            }
-            let expected_rec = match verify_strict_positivity_and_shape(
+            check_term_univ_scope(&ctor.name, &allowed_univs, &f.ty)?;
+            check_sort_univ_scope(&ctor.name, &allowed_univs, &f.sort)?;
+            let expected_rec = verify_strict_positivity_and_shape(
                 &ind.name,
                 &expected_univ_levels,
                 n_params,
                 fi,
                 &f.ty,
-            ) {
-                Ok(shape) => shape,
-                Err(msg) => {
-                    genv.decls.remove(&ind.name);
-                    return Err(KernelError(format!(
-                        "strict positivity violation in constructor `{}` field `{}`: {msg}",
-                        ctor.name, f.name
-                    )));
-                }
-            };
+            )
+            .map_err(|msg| {
+                KernelError(format!(
+                    "strict positivity violation in constructor `{}` field `{}`: {msg}",
+                    ctor.name, f.name
+                ))
+            })?;
             if expected_rec != f.rec_shape {
-                genv.decls.remove(&ind.name);
                 return Err(KernelError(format!(
                     "recursion shape mismatch in constructor `{}` field `{}`",
                     ctor.name, f.name
                 )));
             }
-            let fs = match check_type(genv, &mut ctx, &f.ty) {
-                Ok(s) => s,
-                Err(e) => {
-                    genv.decls.remove(&ind.name);
-                    return Err(e);
-                }
-            };
+            let fs = check_type(&check_env, &mut ctx, &f.ty)?;
             if !fs.leq(&f.sort) {
-                genv.decls.remove(&ind.name);
                 return Err(KernelError(format!(
                     "constructor `{}` field `{}` sort mismatch: expected <= {}, got {fs}",
                     ctor.name, f.name, f.sort
@@ -1058,7 +1043,6 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
             if let Sort::Type(ind_u) = &ind.sort {
                 if let Sort::Type(f_u) = &f.sort {
                     if !f_u.leq(ind_u) {
-                        genv.decls.remove(&ind.name);
                         return Err(KernelError(format!(
                             "universe inconsistency in inductive `{}`: field `{}` lives in Type {f_u} > Type {ind_u}",
                             ind.name, f.name
@@ -1066,14 +1050,14 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
                     }
                 }
             }
-            let fv = nbe::eval(genv, &ctx.vals, &f.ty);
+            let fv = nbe::eval(&check_env, &ctx.vals, &f.ty);
             ctx.push(f.name.clone(), fv);
         }
         while ctx.lvl() > saved_len {
             ctx.pop();
         }
         let (ctor_ty, ctor_sort) = Environment::ctor_type(&ind, ci);
-        genv.insert(
+        pending_ctors.push((
             ctor.name.clone(),
             DeclEntry::Ctor {
                 ind_name: ind.name.clone(),
@@ -1082,9 +1066,15 @@ pub fn add_inductive(genv: &mut Environment, ind: InductiveDecl) -> Result<(), K
                 ty: ctor_ty,
                 ty_sort: ctor_sort,
             },
-        );
+        ));
     }
 
+    // 3. Atomic commit: only reached once every single constructor has passed verification!
+    let ind_rc = Rc::new(ind);
+    genv.insert_verified(ind_rc.name.clone(), DeclEntry::Inductive(ind_rc));
+    for (cname, entry) in pending_ctors {
+        genv.insert_verified(cname, entry);
+    }
     Ok(())
 }
 

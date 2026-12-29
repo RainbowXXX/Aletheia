@@ -1397,11 +1397,11 @@ pub enum DeclEntry {
     },
 }
 
-/// The verified global environment (owned by the kernel).
+/// The verified global environment (owned by the kernel; external code has read-only access).
 #[derive(Clone, Debug, Default)]
 pub struct Environment {
-    pub decls: HashMap<String, DeclEntry>,
-    pub order: Vec<String>,
+    decls: HashMap<String, DeclEntry>,
+    order: Vec<String>,
 }
 
 impl Environment {
@@ -1409,15 +1409,37 @@ impl Environment {
         Self::default()
     }
 
-    pub fn insert(&mut self, name: String, entry: DeclEntry) {
+    /// Kernel-internal registration of a verified declaration.
+    pub(crate) fn insert_verified(&mut self, name: String, entry: DeclEntry) {
         if !self.decls.contains_key(&name) {
             self.order.push(name.clone());
         }
         self.decls.insert(name, entry);
     }
 
+    /// Create an isolated temporary clone containing an unverified inductive header
+    /// (used while checking/elaborating constructor fields without mutating the verified env).
+    pub(crate) fn clone_with_temp_inductive(&self, ind: InductiveDecl) -> Self {
+        let mut copy = self.clone();
+        let name = ind.name.clone();
+        copy.insert_verified(name, DeclEntry::Inductive(Rc::new(ind)));
+        copy
+    }
+
     pub fn get(&self, name: &str) -> Option<&DeclEntry> {
         self.decls.get(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.decls.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.decls.is_empty()
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.order
     }
 
     pub fn get_inductive(&self, name: &str) -> Option<Rc<InductiveDecl>> {
