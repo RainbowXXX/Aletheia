@@ -1252,3 +1252,276 @@ fn diff_adversarial_all_rejected_by_both_kernels() {
         }],
     );
 }
+
+fn run_lean_cli_with_flag(
+    name: &str,
+    extra_flag: Option<&str>,
+    flag_before_path: bool,
+    source: &str,
+) -> (Option<i32>, String, String) {
+    let bin = lean_checker_bin();
+    assert!(
+        bin.exists(),
+        "Lean reference binary not found at {}; build it with `lake build aletheia-check`",
+        bin.display()
+    );
+    let tmp_path = std::env::temp_dir().join(format!(
+        "aletheia_reset_vsmall_{}_{}.alecore",
+        std::process::id(),
+        name
+    ));
+    fs::write(&tmp_path, source).expect("write temp .alecore file");
+    let mut cmd = Command::new(&bin);
+    match (extra_flag, flag_before_path) {
+        (Some(flag), true) => {
+            cmd.arg(flag).arg(&tmp_path);
+        }
+        (Some(flag), false) => {
+            cmd.arg(&tmp_path).arg(flag);
+        }
+        (None, _) => {
+            cmd.arg(&tmp_path);
+        }
+    }
+    let out = cmd.output().expect("spawn Lean aletheia-check");
+    let _ = fs::remove_file(&tmp_path);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn diff_valid_10_lean_verified_small_cli() {
+    let id_bool = RawDecl::DefDecl {
+        name: "id_bool".to_string(),
+        univ_params: vec![],
+        ty: Term::pi("x", ty0(), ty0(), Term::Bool, Term::Bool),
+        body: Term::lam("x", Term::Bool, Term::var(0)),
+        is_theorem: false,
+        is_noncomp: false,
+    };
+
+    // 1. Positive case A: valid_08 (`id_bool -> id_true`)
+    let valid_08 = vec![
+        id_bool.clone(),
+        RawDecl::DefDecl {
+            name: "id_true".to_string(),
+            univ_params: vec![],
+            ty: Term::obs_eq(
+                ty0(),
+                Term::Bool,
+                Term::app(Term::konst("id_bool", vec![]), Term::BTrue),
+                Term::BTrue,
+            ),
+            body: Term::TtS,
+            is_theorem: true,
+            is_noncomp: false,
+        },
+    ];
+    let valid_08_src = encode_decls(&valid_08);
+
+    // Default mode output compatibility preserved verbatim
+    let (code, out, err) = run_lean_cli_with_flag("v08_default", None, true, &valid_08_src);
+    assert_eq!(code, Some(0), "default mode failed: stderr={err}");
+    assert_eq!(out.trim(), "OK (2 declarations verified)");
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+
+    // `--verified-small` mode accepts both flag placements
+    let (code, out, err) =
+        run_lean_cli_with_flag("v08_vsmall_pre", Some("--verified-small"), true, &valid_08_src);
+    assert_eq!(code, Some(0), "verified-small failed: stderr={err}");
+    assert_eq!(
+        out.trim(),
+        "OK (2 declarations verified; verified-small fragment)"
+    );
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+
+    let (code, out, err) = run_lean_cli_with_flag(
+        "v08_vsmall_post",
+        Some("--verified-small"),
+        false,
+        &valid_08_src,
+    );
+    assert_eq!(code, Some(0), "verified-small (post-flag) failed: stderr={err}");
+    assert_eq!(
+        out.trim(),
+        "OK (2 declarations verified; verified-small fragment)"
+    );
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+
+    // 2. Positive case B: 3-layer reference chain (`id_bool -> not_bool -> not_not_true`)
+    let chain3 = vec![
+        id_bool.clone(),
+        RawDecl::DefDecl {
+            name: "not_bool".to_string(),
+            univ_params: vec![],
+            ty: Term::pi("b", ty0(), ty0(), Term::Bool, Term::Bool),
+            body: Term::lam(
+                "b",
+                Term::Bool,
+                Term::bool_rec(
+                    ty0(),
+                    Term::lam("_", Term::Bool, Term::Bool),
+                    Term::BFalse,
+                    Term::BTrue,
+                    Term::app(Term::konst("id_bool", vec![]), Term::var(0)),
+                ),
+            ),
+            is_theorem: false,
+            is_noncomp: false,
+        },
+        RawDecl::DefDecl {
+            name: "not_not_true".to_string(),
+            univ_params: vec![],
+            ty: Term::obs_eq(
+                ty0(),
+                Term::Bool,
+                Term::app(
+                    Term::konst("not_bool", vec![]),
+                    Term::app(Term::konst("not_bool", vec![]), Term::BTrue),
+                ),
+                Term::BTrue,
+            ),
+            body: Term::TtS,
+            is_theorem: true,
+            is_noncomp: false,
+        },
+    ];
+    // Confirm cross-kernel agreement on the 3-layer chain as well
+    assert_both_accept("valid_10_chain3", &chain3);
+    let chain3_src = encode_decls(&chain3);
+    let (code, out, err) =
+        run_lean_cli_with_flag("chain3_vsmall", Some("--verified-small"), true, &chain3_src);
+    assert_eq!(code, Some(0), "chain3 verified-small failed: stderr={err}");
+    assert_eq!(
+        out.trim(),
+        "OK (3 declarations verified; verified-small fragment)"
+    );
+    assert!(err.is_empty(), "unexpected stderr: {err}");
+
+    // 3. Negative case A1: universe-polymorphic `poly_id.{u}` is accepted by normal mode,
+    //    but rejected by `--verified-small` specifically as FRAGMENT ERROR (exit code 4).
+    let u = Level::Param("u".to_string());
+    let ty_u = USort::Type(u.clone());
+    let ty_su = USort::Type(Level::succ(u));
+    let poly_id = vec![RawDecl::DefDecl {
+        name: "poly_id".to_string(),
+        univ_params: vec!["u".to_string()],
+        ty: Term::pi(
+            "A",
+            ty_su,
+            ty_u.clone(),
+            Term::sort(ty_u.clone()),
+            Term::pi("x", ty_u.clone(), ty_u.clone(), Term::var(0), Term::var(1)),
+        ),
+        body: Term::lam(
+            "A",
+            Term::sort(ty_u),
+            Term::lam("x", Term::var(0), Term::var(0)),
+        ),
+        is_theorem: false,
+        is_noncomp: false,
+    }];
+    let poly_src = encode_decls(&poly_id);
+    let (code_def, out_def, err_def) =
+        run_lean_cli_with_flag("poly_default", None, true, &poly_src);
+    assert_eq!(code_def, Some(0), "normal mode must accept poly_id: {err_def}");
+    assert_eq!(out_def.trim(), "OK (1 declarations verified)");
+
+    let (code_vs, out_vs, err_vs) =
+        run_lean_cli_with_flag("poly_vsmall", Some("--verified-small"), true, &poly_src);
+    assert_eq!(
+        code_vs,
+        Some(4),
+        "poly_id must exit with code 4 (fragment error), got {code_vs:?}, stderr={err_vs}"
+    );
+    assert!(out_vs.trim().is_empty(), "expected empty stdout, got: {out_vs}");
+    assert!(
+        err_vs.starts_with("FRAGMENT ERROR:"),
+        "expected FRAGMENT ERROR prefix, got: {err_vs}"
+    );
+
+    // 4. Negative case A2: axiom declaration accepted by normal mode, rejected with FRAGMENT ERROR (exit 4)
+    let ax_decls = vec![RawDecl::AxiomDecl {
+        name: "P".to_string(),
+        univ_params: vec![],
+        ty: Term::sort(USort::SProp),
+        is_noncomp: true,
+    }];
+    let ax_src = encode_decls(&ax_decls);
+    let (code_def, out_def, err_def) = run_lean_cli_with_flag("ax_default", None, true, &ax_src);
+    assert_eq!(code_def, Some(0), "normal mode must accept axiom P: {err_def}");
+    assert_eq!(out_def.trim(), "OK (1 declarations verified)");
+
+    let (code_vs, out_vs, err_vs) =
+        run_lean_cli_with_flag("ax_vsmall", Some("--verified-small"), true, &ax_src);
+    assert_eq!(
+        code_vs,
+        Some(4),
+        "axiom must exit with code 4 (fragment error), got {code_vs:?}, stderr={err_vs}"
+    );
+    assert!(out_vs.trim().is_empty());
+    assert!(
+        err_vs.starts_with("FRAGMENT ERROR:"),
+        "expected FRAGMENT ERROR prefix, got: {err_vs}"
+    );
+
+    // 5. Negative case B: in-fragment type mismatch (`id_bool true ~ false`) -> KERNEL ERROR (exit 1)
+    let bad_small = vec![
+        id_bool,
+        RawDecl::DefDecl {
+            name: "bad_id".to_string(),
+            univ_params: vec![],
+            ty: Term::obs_eq(
+                ty0(),
+                Term::Bool,
+                Term::app(Term::konst("id_bool", vec![]), Term::BTrue),
+                Term::BFalse,
+            ),
+            body: Term::TtS,
+            is_theorem: true,
+            is_noncomp: false,
+        },
+    ];
+    let bad_small_src = encode_decls(&bad_small);
+    let (code_vs, out_vs, err_vs) =
+        run_lean_cli_with_flag("bad_small_vsmall", Some("--verified-small"), true, &bad_small_src);
+    assert_eq!(
+        code_vs,
+        Some(1),
+        "in-fragment mismatch must exit with code 1 (kernel error), got {code_vs:?}, stderr={err_vs}"
+    );
+    assert!(out_vs.trim().is_empty());
+    assert!(
+        err_vs.starts_with("KERNEL ERROR:"),
+        "expected KERNEL ERROR prefix, got: {err_vs}"
+    );
+
+    // 6. Negative case C: malformed source -> PARSE ERROR (exit 3)
+    let (code_vs, out_vs, err_vs) =
+        run_lean_cli_with_flag("parse_err_vsmall", Some("--verified-small"), true, "(def broken");
+    assert_eq!(
+        code_vs,
+        Some(3),
+        "parse failure must exit with code 3 (parse error), got {code_vs:?}, stderr={err_vs}"
+    );
+    assert!(out_vs.trim().is_empty());
+    assert!(
+        err_vs.starts_with("PARSE ERROR:"),
+        "expected PARSE ERROR prefix, got: {err_vs}"
+    );
+
+    // 7. Usage error: `--verified-small` without a file path -> exit 2 + Usage message
+    let out_usage = Command::new(lean_checker_bin())
+        .arg("--verified-small")
+        .output()
+        .expect("spawn Lean aletheia-check for usage check");
+    assert_eq!(out_usage.status.code(), Some(2));
+    let err_usage = String::from_utf8_lossy(&out_usage.stderr);
+    assert!(
+        err_usage.starts_with("Usage:"),
+        "expected Usage prefix, got: {err_usage}"
+    );
+}

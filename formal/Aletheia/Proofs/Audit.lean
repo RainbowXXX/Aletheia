@@ -3,7 +3,7 @@ import Aletheia
 /-!
 # Formal Audit & Axiom Footprint Pinning (`Audit.lean`)
 
-Explicitly pins the exact theorem signatures across all 6 proof modules and prints their
+Explicitly pins the exact theorem signatures across all 7 proof modules and prints their
 Lean 4 kernel axiom footprints via `#print axioms`:
 1. `LevelSoundness`: soundness & completeness of level algebra (`leq`, `eqv`, three-valued `decideEq`).
 2. `Confluence`: De Bruijn renaming/substitution algebra and Church–Rosser confluence of `ParRedStar`.
@@ -24,6 +24,12 @@ Lean 4 kernel axiom footprints via `#print axioms`:
    (`Check.check fuel Env.empty [] t .emptyS ≠ .ok ()`, `executable_checkDecls_no_false_decl`,
    `executable_checkDecls_no_emptyS_decl`), together with concrete non-vacuousness witnesses
    including the full `valid_08` (`id_bool → id_true`) multi-declaration pipeline.
+7. `VerifiedSmallCLI`: pure verified entry points `checkVerifiedSmallDecls` and
+   `checkVerifiedSmallSource` backing `aletheia-check --verified-small`, directly exporting
+   soundness, semantic interpretation, and no-false-decl consistency without requiring external
+   fragment premises from callers, plus concrete witnesses for `valid_08`, a 3-layer reference
+   chain (`id_bool → not_bool → not_not_true`), out-of-fragment rejection, in-fragment type
+   mismatch rejection, and parse error rejection.
 
 Every printed axiom must belong exclusively to Lean 4's standard axioms
 (`propext`, `Quot.sound`, `Classical.choice`). Zero custom axioms, zero `sorry`, zero `partial`.
@@ -35,6 +41,7 @@ open Aletheia
 open Aletheia.Proofs
 open Aletheia.Proofs.OTTModel
 open Aletheia.Proofs.ExecutableConsistency
+open Aletheia.Proofs.VerifiedSmallCLI
 
 -- ==================== 1. LevelSoundness Signature Pins ====================
 
@@ -289,6 +296,71 @@ example : ∀ (fuel : Nat) (env : Env),
     Check.checkDecls fuel valid08FalseCandidateIdBool ≠ .ok env :=
   valid08_false_candidate_id_bool_rejected
 
+-- ==================== 6c. Verified-Small CLI Pure Entrypoint Pins ====================
+
+example : ∀ {fuel : Nat} {ds : List RawDecl} {env : Env},
+    checkVerifiedSmallDecls fuel ds = .ok env → WfSmallEnv env :=
+  checkVerifiedSmallDecls_wfSmallEnv
+
+example : ∀ {fuel : Nat} {ds : List RawDecl} {env : Env},
+    checkVerifiedSmallDecls fuel ds = .ok env →
+    ∀ {name : String} {d : Decl}, env.lookup name = some d →
+    ∃ ty body isThm isNc,
+      d = .defDecl [] ty body isThm isNc ∧
+      isSmallTy (expandEnv env ty) = true ∧
+      isSmallTerm (expandEnv env body) = true ∧
+      HasTypeSmall [] (expandEnv env body) (expandEnv env ty) ∧
+      (∀ ρ, SemHasType ρ (expandEnv env body) (expandEnv env ty)) :=
+  checkVerifiedSmallDecls_sound
+
+example : ∀ (fuel : Nat) (ds : List RawDecl) (env : Env),
+    checkVerifiedSmallDecls fuel ds = .ok env →
+    ∀ (name : String) (d : Decl), env.lookup name = some d →
+    ¬ ParRedStar env (Env.declType d) .emptyS :=
+  checkVerifiedSmallDecls_no_false_decl
+
+example : ∀ (fuel : Nat) (ds : List RawDecl),
+    ds.any (fun d => match d with | .defDecl _ _ .emptyS _ _ _ => true | _ => false) = true →
+    ∀ env, checkVerifiedSmallDecls fuel ds ≠ .ok env :=
+  checkVerifiedSmallDecls_no_emptyS_decl
+
+example : ∀ {fuel : Nat} {src : String} {ds : List RawDecl} {env : Env},
+    checkVerifiedSmallSource fuel src = .ok (ds, env) →
+    SExpr.parseDecls src = .ok ds ∧
+    WfSmallEnv env ∧
+    (∀ {name : String} {d : Decl}, env.lookup name = some d →
+      ∃ ty body isThm isNc,
+        d = .defDecl [] ty body isThm isNc ∧
+        isSmallTy (expandEnv env ty) = true ∧
+        isSmallTerm (expandEnv env body) = true ∧
+        HasTypeSmall [] (expandEnv env body) (expandEnv env ty) ∧
+        (∀ ρ, SemHasType ρ (expandEnv env body) (expandEnv env ty))) :=
+  checkVerifiedSmallSource_sound
+
+example : ∀ (fuel : Nat) (src : String) (ds : List RawDecl) (env : Env),
+    checkVerifiedSmallSource fuel src = .ok (ds, env) →
+    ∀ (name : String) (d : Decl), env.lookup name = some d →
+    ¬ ParRedStar env (Env.declType d) .emptyS :=
+  checkVerifiedSmallSource_no_false_decl
+
+example : checkVerifiedSmallDecls 64 valid08Decls = .ok valid08Env :=
+  valid08_verifiedSmall_ok
+
+example : checkVerifiedSmallDecls 64 chain3Decls = .ok chain3Env :=
+  chain3_verifiedSmall_ok
+
+example : (Check.checkDecls 64 [polyIdDecl]).isOk = true :=
+  polyId_normal_ok
+
+example : checkVerifiedSmallDecls 64 [polyIdDecl] = .error .outsideSmallFragment :=
+  polyId_verifiedSmall_outside
+
+example : ∃ e, checkVerifiedSmallDecls 64 valid08FalseCandidateIdBool = .error (.kernelError e) :=
+  badSmallMismatch_verifiedSmall_kernelError
+
+example : ∃ msg, checkVerifiedSmallSource 64 "(" = .error (.parseError msg) :=
+  brokenSrc_verifiedSmall_parseError
+
 -- ==================== 7. Axiom Footprint Audit ====================
 
 #print axioms Level.leq_iff_eval
@@ -353,5 +425,17 @@ example : ∀ (fuel : Nat) (env : Env),
 #print axioms valid08_wfSmallEnv
 #print axioms valid08_false_candidates_in_fragment
 #print axioms valid08_false_candidate_id_bool_rejected
+#print axioms checkVerifiedSmallDecls_wfSmallEnv
+#print axioms checkVerifiedSmallDecls_sound
+#print axioms checkVerifiedSmallDecls_no_false_decl
+#print axioms checkVerifiedSmallDecls_no_emptyS_decl
+#print axioms checkVerifiedSmallSource_sound
+#print axioms checkVerifiedSmallSource_no_false_decl
+#print axioms valid08_verifiedSmall_ok
+#print axioms chain3_verifiedSmall_ok
+#print axioms polyId_normal_ok
+#print axioms polyId_verifiedSmall_outside
+#print axioms badSmallMismatch_verifiedSmall_kernelError
+#print axioms brokenSrc_verifiedSmall_parseError
 
 end Aletheia.Audit
