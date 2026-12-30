@@ -1,0 +1,122 @@
+# Aletheia-Reset Formal Verification & TCB Audit Report
+
+- **Date**: 2026-12-30
+- **Lean Toolchain**: `leanprover/lean4:v4.36.0`
+- **Rust Edition**: Rust 2024 (zero external dependencies)
+- **Methodology**: **Formal-First → 1-to-1 Rust Implementation**
+
+---
+
+## 1. Executive Summary
+
+`aletheia-reset` is a ground-up redesign of the Aletheia mathematical proof kernel built by first sealing a complete, executable, formally verified kernel in Lean 4 (`formal/`) and then deriving a 1-to-1 structurally isomorphic zero-dependency Rust kernel (`src/`).
+
+### Key Architectural Choices
+1. **Minimal Core Calculus (37 Fixed-Arity Constructors)**:
+   - Core λ-calculus (`Π`, `Σ` with η), strict proof-irrelevant propositions (`SProp`, `UnitS`, `EmptyS`, `exfalso`), finite base types in `Type 0` (`Unit`, `Empty`, `Bool`), well-founded trees (`WType` / `sup` / `wRec`), native effective quotients (`Quot` / `quotMk` / `quotRec`), and full structural Observational Type Theory (`ObsEq`, `refl`, `substS`, `cast`, `castRefl`).
+   - **No `InductiveDecl`**, **no nested `List Term`**, and **no strict positivity checker** in the kernel.
+2. **Polymorphic Universes Without Implicit Cumulativity**:
+   - `Type u` with `zero / succ / max / param` and an algebraic three-valued decision procedure (`Level.decideEq : equal | disjoint | unknown`).
+   - Cross-level lifting is explicit via `ULift u v A` / `uliftMk` / `uliftDown`; `DefEq` is a pure equivalence relation without subtyping.
+3. **Pure Syntactic WHNF & Type-Directed Conversion**:
+   - Both the Lean reference checker (`formal/Aletheia/Check.lean`) and the Rust kernel (`src/check.rs`) operate directly on `Term` with explicit depth-indexed `fuel`.
+   - Zero parallel `Val`/`Closure` domain and zero unproved semantic bridge assumptions (`NbESemModel`).
+4. **Full Structural OTT**:
+   - Value-level `ObsEq` reduces structurally across `SProp` (proof irrelevance), `PropExt`, `FunExt`, `Σ`, `Unit`/`Empty`/`Bool`, `W`, effective `Quot` (`ObsEq (Quot A R E) (quotMk a) (quotMk b) ↦ R a b`), and `ULift`.
+   - Type-level `ObsEq (Type u) A B` performs structural decomposition and constructor discrimination (`Bool ~ Unit ↦ EmptyS`, `Π ~ Σ ↦ EmptyS`), guarded by `Level.decideEq` so polymorphic `Type u ~ Type v` stays strictly neutral.
+
+---
+
+## 2. Formal-First Payoff: Real Kernel Bug Caught Before Rust Implementation
+
+During the formal proof of `denotesTy_wStepType` in `formal/Aletheia/Proofs/OTTConsistency.lean`, Lean caught a real De Bruijn index bug in `formal/Aletheia/Syntax.lean`:
+
+- In `Term.wStepType`, under the two binders `a : A` (index `1`) and `f : B a → W u A B` (index `0`), the domain of the induction hypothesis `ihDom` had been written `(.app (B.shift 2 0) (.var 0))` (indexing `f`) instead of `(.app (B.shift 2 0) (.var 1))` (indexing `a`).
+- Fixing this single index in `Syntax.lean` propagated cleanly across `Spec.lean`, `Check.lean`, all 5 Lean proof modules, and the Rust mirror `Term::w_step_type` **before a single line of Rust was written**.
+- A dedicated regression test (`adv_16_wrec_bad_step_regression` in `tests/differential.rs`) verifies that both Lean and Rust reject the old buggy `ihDom` shape.
+
+---
+
+## 3. Lean 4 Formalization Inventory (`formal/`)
+
+Build & audit command:
+```bash
+cd formal && lake build Aletheia Aletheia.Proofs.Audit aletheia-check
+```
+- **Build result**: `Build completed successfully (41 jobs)`, **0 errors**, **0 warnings**.
+- **Static audit** (`grep -rnE '\b(sorry|admit|partial|opaque)\b|^\s*axiom\b' Aletheia/ Main.lean`): **0 matches in code** (only doc comments stating zero usage).
+
+| Module | Lines | Role / Key Proven Theorems |
+|---|---:|---|
+| `Aletheia/Level.lean` | 199 | Universe level algebra, `LevelEq`, `USort`, `decompose`, `leq`, `eqv`, `decideEq`, `mkMax` |
+| `Aletheia/Syntax.lean` | 631 | 37 fixed-arity `Term` constructors, `KernelError`, `mapTerm`/`shift`/`subst`/`substLevels`, all canonical OTT/`W`/`Quot` macros, `Env` |
+| `Aletheia/SExpr.lean` | 224 | Total (0-`partial`) `.alecore` v2 tokenizer, parser, and AST decoder |
+| `Aletheia/Spec.lean` | 688 | Declarative non-mutual `ParRed`/`ParRedStar` and mutual `HasType`/`DefEq`/`DefEqNeu`, `WfCtx`, `WfEnv` |
+| `Aletheia/Check.lean` | 714 | Total (0-`partial`) executable `whnf`, `isDefEq`, `isDefEqNeu`, `checkType`, `check`, `infer`, `checkDecl`, `checkDecls` |
+| `Main.lean` | 25 | Reference Lean CLI (`aletheia-check <file.alecore>`, `defaultFuel = 10000`) |
+| `Proofs/LevelSoundness.lean` | 905 | `leq_iff_eval`, `eqv_iff_eval`, `decideEq_equal_sound`, `decideEq_disjoint_sound` |
+| `Proofs/Confluence.lean` | 1,946 | Complete De Bruijn algebra + Takahashi `parRedStar_confluence` |
+| `Proofs/CheckerSoundness.lean` | 1,418 | Unconditional zero-assumption `whnf_sound`, `isDefEq_sound`, `isDefEqNeu_sound`, `checkType_sound`, `check_sound`, `infer_sound`, `checkDecl_sound`, `checkDecls_sound`, `whnf_fuel_mono`, `whnf_deterministic`, `checkDecl_no_redef`, `checkDecl_theorem_must_be_sprop`, `whnf_obsEq_sort_poly_neutral` |
+| `Proofs/MetaTheory.lean` | 1,022 | `hasType_ren`, `defEq_ren`, `defEqNeu_ren`, `hasType_weaken`, `defEq_weaken`, `parRed_substLevels`, `parRedStar_substLevels`, `parRedStar_sort_inj`, `obsEq_bool_disj_not_unitS`, `obsEq_ty_disj_not_unitS` |
+| `Proofs/OTTConsistency.lean` | 6,473 | Tarski-OTT denotational model directly on real `Aletheia.Term`: `parRed_denotes`, `parRedStar_denotes`, `hasTypeSmall_sound`, `hasTypeSmall_to_hasType`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj` |
+| `Proofs/Audit.lean` | 176 | Explicit non-vacuous type-signature pins + `#print axioms` for all 31 flagship theorems |
+
+### Axiom Audit (`Aletheia/Proofs/Audit.lean`)
+All **31** pinned flagship theorems depend **solely** on Lean 4's standard axioms:
+```text
+[propext, Classical.choice, Quot.sound]
+```
+Zero custom axioms, zero `sorryAx`, zero `partial`, zero `opaque`.
+
+---
+
+## 4. 1-to-1 Rust Kernel & TCB Static Audit (`src/`)
+
+| Lean Module | Rust Mirror | Lines |
+|---|---|---:|
+| `formal/Aletheia/Level.lean` | `src/level.rs` | 323 |
+| `formal/Aletheia/Syntax.lean` | `src/syntax.rs` | 1,665 |
+| `formal/Aletheia/SExpr.lean` | `src/sexpr.rs` | 715 |
+| `formal/Aletheia/Check.lean` | `src/check.rs` | 1,494 |
+| `formal/Main.lean` | `src/lib.rs` + `src/main.rs` | 83 |
+| **Total Rust Kernel (`src/`)** | | **4,280** |
+
+### Rust TCB Hygiene Audit
+- **External crate dependencies (`Cargo.toml`)**: **0** (`[dependencies]` empty).
+- **`unsafe`**: **0** (`#![forbid(unsafe_code)]` enabled at crate roots `src/lib.rs` and `src/main.rs`).
+- **`HashMap` / `HashSet`**: **0** (all lookups use deterministic ordered `Vec`s matching Lean's `List`).
+- **Panicking macros / methods** (`panic!`, `.unwrap()`, `.expect()`, `assert!`, `unreachable!`, `todo!`, `unimplemented!`): **0** across all of `src/`.
+- **Compiler & Clippy diagnostics** (`cargo check --all-targets && cargo clippy --all-targets -- -D warnings`): **0 errors, 0 warnings**.
+
+---
+
+## 5. Whitebox & Cross-Kernel Differential Test Suite (`tests/`)
+
+Executed via `cargo test`:
+- **Whitebox unit tests (`tests/whitebox.rs`, 666 lines)**: **10 / 10 passed**
+  - Level algebra (`leq`, `eqv`, `decide_eq`, `mk_max`, sort rules)
+  - `SProp` proof irrelevance & `PropExt`
+  - Explicit `ULift` (β, η) & rejection of implicit cumulativity (`Bool : Type 1`, `Type 0 : Type 2`)
+  - `Π`, `Σ`, `Unit`, `Empty` η-conversion
+  - `W`-type `Nat` encoding, `isZero`, and `add` (`add 2 1 == 3`, `add 1 1 != 3`)
+  - Effective `Quot` + `quotRec` (collapsed quotient proof + rejection of non-respecting elimination)
+  - Full structural OTT (`FunExt`, `Bool != Unit`, `Π != Σ`, `Cast`, `CastRefl`)
+  - Polymorphic `Type u ~ Type v` neutrality
+  - All declaration guards (`Redefinition`, `DuplicateUnivParam`, `UnboundUnivParam`, `TheoremNotSProp`, `NoncomputableTaint`, `FuelExhausted`)
+  - `.alecore` v2 S-expression encode/decode round-trip
+- **Cross-kernel differential & adversarial tests (`tests/differential.rs`, 1,142 lines)**: **9 / 9 test functions passed** (running identical `.alecore` v2 programs through **both** the Rust kernel and the compiled Lean 4 binary `formal/.lake/build/bin/aletheia-check`):
+  - **8 valid differential suites**: universe polymorphism + `ULift`, `SProp` + `PropExt`, `W`-type `Nat` + `add` + `2 + 1 = 3`, effective `Quot` (collapsed & diagonal `quotMk btrue ≠ quotMk bfalse`), OTT (`Bool ≠ Unit`, `FunExt`, `Cast`, `CastRefl`), noncomputable rules, structural `Cast` across `Σ`/`ULift`/`W` + `unitRec`, and exact Rust-vs-Lean CLI stdout parity (`OK (N declarations verified)`).
+  - **20 adversarial / negative cases**: bogus `EmptyS`, `btrue ~ bfalse`, `Bool ~ Unit`, `Π ~ Σ`, polymorphic `Type u ~ Type v` collapse, implicit cumulativity (`Bool : Type 1`, `Type 0 : Type 2`), non-`SProp` `theorem`, computable ref to `noncomputable` axiom, redefinition, duplicate/unbound universe params, universe arity mismatch, unbound variable, unknown constant, `wRec` De Bruijn regression, non-respecting `quotRec`, and malformed `.alecore` v1/syntax inputs — **all rejected by both kernels**.
+
+---
+
+## 6. Explicit Scope Boundaries & Honest Limitations
+
+1. **Fuel-Bounded Partial Correctness**:
+   - Both the Lean executable checker (`Check.lean`) and the Rust kernel (`src/check.rs`) are total via explicit `fuel`. Exhausting fuel returns `KernelError::FuelExhausted` and **never** produces a false accept (proved unconditionally in `CheckerSoundness.lean`). Strong normalization / completeness for arbitrary fuel bounds is not claimed.
+2. **Universe-Bounded Semantic Consistency (Gödel Boundary)**:
+   - `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, and `ott_real_term_pi_sigma_disj` are formally proved directly on real `Aletheia.Term` for the closed `{SProp, Type 0}` + `Type 0 : Type 1` fragment (`HasTypeSmall`, embedded into `Spec.HasType` via `hasTypeSmall_to_hasType`). Consistent with Gödel's Second Incompleteness Theorem, full unbounded polymorphic universe hierarchy consistency cannot be proved inside Lean 4 without stronger large-cardinal axioms.
+3. **Lean-to-Rust Correspondence**:
+   - Equivalence between `formal/Aletheia/` and `src/` is established by line-by-line 1-to-1 structural isomorphism (same 37 constructors, same macros, same fuel decrements, same error variants) backed by cross-kernel differential & adversarial testing, rather than a mechanically verified Lean-to-Rust compiler.
+4. **Surface Language Deferred**:
+   - This milestone seals the trusted core kernel and `.alecore` v2 interchange format; surface syntax, elaborator, tactic engine, and standard library sit outside the TCB and belong to subsequent phases.

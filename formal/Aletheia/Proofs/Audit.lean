@@ -1,0 +1,176 @@
+import Aletheia
+
+/-!
+# Formal Audit & Axiom Footprint Pinning (`Audit.lean`)
+
+Explicitly pins the exact theorem signatures across all 5 proof modules and prints their
+Lean 4 kernel axiom footprints via `#print axioms`:
+1. `LevelSoundness`: soundness & completeness of level algebra (`leq`, `eqv`, three-valued `decideEq`).
+2. `Confluence`: De Bruijn renaming/substitution algebra and Church–Rosser confluence of `ParRedStar`.
+3. `CheckerSoundness`: unconditional, zero-assumption soundness of `whnf`, `isDefEq`, `isDefEqNeu`,
+   `checkType`, `check`, `infer`, `checkDecl`, `checkDecls`, plus fuel monotonicity, WHNF determinism,
+   no-redefinition, theorem-in-`SProp`, and polymorphic `ObsEq (Type _) (Type _) (Type u) (Type v)` neutrality.
+4. `MetaTheory`: context renaming & weakening, universe-level substitution stability of `ParRed`/`ParRedStar`,
+   sort injectivity, and syntactic non-confusion.
+5. `OTTConsistency`: direct Tarski-OTT denotational semantics on real `Aletheia.Term`, `ParRed` / `ParRedStar`
+   denotation preservation, mutual soundness of the `{SProp, Type 0}` + `Type 0 : Type 1` fragment
+   (`HasTypeSmall` / `DefEqSmall` / `DefEqNeuSmall`), embedding into `Spec`, and real-term consistency
+   and disjointness corollaries (`EmptyS`, `Empty`, `true ≠ false`, `Bool ≠ Unit`, `SProp ≠ Bool`, `Π ≠ Σ`).
+
+Every printed axiom must belong exclusively to Lean 4's standard axioms
+(`propext`, `Quot.sound`, `Classical.choice`). Zero custom axioms, zero `sorry`, zero `partial`.
+-/
+
+namespace Aletheia.Audit
+
+open Aletheia
+open Aletheia.Proofs
+open Aletheia.Proofs.OTTModel
+
+-- ==================== 1. LevelSoundness Signature Pins ====================
+
+example : ∀ a b : Level, a.leq b = true ↔ ∀ σ, a.eval σ ≤ b.eval σ :=
+  Level.leq_iff_eval
+
+example : ∀ a b : Level, a.eqv b = true ↔ ∀ σ, a.eval σ = b.eval σ :=
+  Level.eqv_iff_eval
+
+example : ∀ {a b : Level}, Level.decideEq a b = .equal → ∀ σ, a.eval σ = b.eval σ :=
+  Level.decideEq_equal_sound
+
+example : ∀ {a b : Level}, Level.decideEq a b = .disjoint → ∀ σ, a.eval σ ≠ b.eval σ :=
+  Level.decideEq_disjoint_sound
+
+-- ==================== 2. Confluence Signature Pins ====================
+
+example : ∀ {env : Env}, ClosedEnv env → ∀ {a b c : Term},
+    ParRedStar env a b → ParRedStar env a c →
+    ∃ d, ParRedStar env b d ∧ ParRedStar env c d :=
+  parRedStar_confluence
+
+-- ==================== 3. CheckerSoundness Signature Pins ====================
+
+example : ∀ (fuel : Nat) (env : Env) (t t' : Term),
+    Check.whnf fuel env t = .ok t' → ParRedStar env t t' :=
+  whnf_sound
+
+example : ∀ {fuel : Nat} {env : Env} {Γ : Ctx} {t1 t2 A : Term},
+    Check.isDefEq fuel env Γ t1 t2 A = .ok true → DefEq env Γ t1 t2 A :=
+  isDefEq_sound
+
+example : ∀ {fuel : Nat} {env : Env} {Γ : Ctx} {n1 n2 T : Term},
+    Check.isDefEqNeu fuel env Γ n1 n2 = .ok T → DefEqNeu env Γ n1 n2 T :=
+  isDefEqNeu_sound
+
+example : ∀ {fuel : Nat} {env : Env} {Γ : Ctx} {A : Term} {s : USort},
+    Check.checkType fuel env Γ A = .ok s → HasType env Γ A (.sort s) :=
+  checkType_sound
+
+example : ∀ {fuel : Nat} {env : Env} {Γ : Ctx} {t A : Term},
+    Check.check fuel env Γ t A = .ok () → HasType env Γ t A :=
+  check_sound
+
+example : ∀ {fuel : Nat} {env : Env} {Γ : Ctx} {t A : Term},
+    Check.infer fuel env Γ t = .ok A → HasType env Γ t A :=
+  infer_sound
+
+example : ∀ {fuel : Nat} {env env' : Env} {d : RawDecl},
+    WfEnv env → Check.checkDecl fuel env d = .ok env' → WfEnv env' :=
+  checkDecl_sound
+
+example : ∀ {fuel : Nat} {ds : List RawDecl} {env : Env},
+    Check.checkDecls fuel ds = .ok env → WfEnv env :=
+  checkDecls_sound
+
+example : ∀ {fuel1 fuel2 : Nat} {env : Env} {t t1 t2 : Term},
+    Check.whnf fuel1 env t = .ok t1 → Check.whnf fuel2 env t = .ok t2 → t1 = t2 :=
+  whnf_deterministic
+
+-- ==================== 4. MetaTheory Signature Pins ====================
+
+example : ∀ {env : Env}, ClosedTyEnv env → ∀ {Γ : Ctx} {t A B : Term},
+    HasType env Γ t A → HasType env (B :: Γ) (t.shift 1 0) (A.shift 1 0) :=
+  hasType_weaken
+
+example : ∀ (m : List (String × Level)) {t t' : Term},
+    ParRedStar Env.empty t t' → ParRedStar Env.empty (t.substLevels m) (t'.substLevels m) :=
+  parRedStar_substLevels
+
+example : ∀ {env : Env}, ClosedEnv env →
+    ¬ ∃ w, ParRedStar env (.obsEq .type0 .bool .btrue .bfalse) w ∧ ParRedStar env .unitS w :=
+  obsEq_bool_disj_not_unitS
+
+example : ∀ {env : Env}, ClosedEnv env →
+    ¬ ∃ w, ParRedStar env (.obsEq (.type (.succ .zero)) (.sort .type0) .bool .unit) w ∧
+           ParRedStar env .unitS w :=
+  obsEq_ty_disj_not_unitS
+
+-- ==================== 5. OTTConsistency (Real-Term) Signature Pins ====================
+
+example : ∀ {Γ t A}, HasTypeSmall Γ t A → HasType Env.empty Γ t A :=
+  hasTypeSmall_to_hasType
+
+example : ∀ {Γ t A}, HasTypeSmall Γ t A → ∀ ρ, SemCtx ρ Γ → SemHasType ρ t A :=
+  hasTypeSmall_sound
+
+example : ∀ {Γ t1 t2 A}, DefEqSmall Γ t1 t2 A → ∀ ρ, SemCtx ρ Γ → SemDefEq ρ t1 t2 A :=
+  defEqSmall_sound
+
+example : ∀ {Γ n1 n2 T}, DefEqNeuSmall Γ n1 n2 T → ∀ ρ, SemCtx ρ Γ → SemDefEqNeu ρ n1 n2 T :=
+  defEqNeuSmall_sound
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t .emptyS :=
+  ott_real_term_consistency
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t .empty :=
+  ott_real_term_empty_uninhabited
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq .type0 .bool .btrue .bfalse) :=
+  ott_real_term_bool_disj
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq (.type (.succ .zero)) (.sort .type0) .bool .unit) :=
+  ott_real_term_ty_disj
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq (.type (.succ .zero)) (.sort .type0) (.sort .sprop) .bool) :=
+  ott_real_term_sprop_bool_disj
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t
+    (.obsEq (.type (.succ .zero)) (.sort .type0)
+      (.pi "_" .type0 .type0 .bool .bool) (.sigma "_" .type0 .type0 .bool .bool)) :=
+  ott_real_term_pi_sigma_disj
+
+-- ==================== 6. Axiom Footprint Audit ====================
+
+#print axioms Level.leq_iff_eval
+#print axioms Level.eqv_iff_eval
+#print axioms Level.decideEq_equal_sound
+#print axioms Level.decideEq_disjoint_sound
+#print axioms parRedStar_confluence
+#print axioms whnf_sound
+#print axioms isDefEq_sound
+#print axioms isDefEqNeu_sound
+#print axioms checkType_sound
+#print axioms check_sound
+#print axioms infer_sound
+#print axioms checkDecl_sound
+#print axioms checkDecls_sound
+#print axioms whnf_fuel_mono
+#print axioms whnf_deterministic
+#print axioms checkDecl_no_redef
+#print axioms checkDecl_theorem_must_be_sprop
+#print axioms whnf_obsEq_sort_poly_neutral
+#print axioms hasType_weaken
+#print axioms parRedStar_substLevels
+#print axioms obsEq_bool_disj_not_unitS
+#print axioms obsEq_ty_disj_not_unitS
+#print axioms parRedStar_denotes
+#print axioms hasTypeSmall_to_hasType
+#print axioms hasTypeSmall_sound
+#print axioms ott_real_term_consistency
+#print axioms ott_real_term_empty_uninhabited
+#print axioms ott_real_term_bool_disj
+#print axioms ott_real_term_ty_disj
+#print axioms ott_real_term_sprop_bool_disj
+#print axioms ott_real_term_pi_sigma_disj
+
+end Aletheia.Audit
