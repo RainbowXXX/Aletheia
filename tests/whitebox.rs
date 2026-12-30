@@ -240,11 +240,42 @@ fn test_ulift_and_no_implicit_cumulativity() {
         Level::Zero,
         l1.clone(),
         Term::Bool,
-        Term::ulift_down(Level::Zero, l1, Term::Bool, Term::var(0)),
+        Term::ulift_down(Level::Zero, l1.clone(), Term::Bool, Term::var(0)),
     );
     assert_eq!(
         is_def_eq(DEFAULT_FUEL, &env, &ctx_u, &Term::var(0), &eta_rhs, &lifted),
         Ok(true)
+    );
+
+    // Issue #1 regression: syntactically distinct but definitionally equal neutral ULift terms
+    // must succeed without cycling/exhausting fuel or overflowing the stack!
+    let f_ty = Term::pi("b", ty0(), ty1(), Term::Bool, lifted.clone());
+    let ctx_f = ctx.extend(f_ty);
+    let id_btrue = Term::app(Term::lam("x", Term::Bool, Term::var(0)), Term::BTrue);
+    let lhs_neu = Term::app(Term::var(0), id_btrue);
+    let rhs_neu = Term::app(Term::var(0), Term::BTrue);
+    let rhs_neq = Term::app(Term::var(0), Term::BFalse);
+    assert_eq!(
+        is_def_eq(DEFAULT_FUEL, &env, &ctx_f, &lhs_neu, &rhs_neu, &lifted),
+        Ok(true),
+        "neutral ULift terms f (id btrue) and f btrue must be definitionally equal"
+    );
+    assert_eq!(
+        is_def_eq(DEFAULT_FUEL, &env, &ctx_f, &lhs_neu, &rhs_neq, &lifted),
+        Ok(false),
+        "neutral ULift terms f (id btrue) and f bfalse must NOT be definitionally equal"
+    );
+    // Neutral vs eta-expanded neutral ULift term
+    let rhs_eta = Term::ulift_mk(
+        Level::Zero,
+        l1.clone(),
+        Term::Bool,
+        Term::ulift_down(Level::Zero, l1, Term::Bool, rhs_neu),
+    );
+    assert_eq!(
+        is_def_eq(DEFAULT_FUEL, &env, &ctx_f, &lhs_neu, &rhs_eta, &lifted),
+        Ok(true),
+        "neutral ULift term must equal its eta-expanded form"
     );
 }
 

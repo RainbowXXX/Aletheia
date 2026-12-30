@@ -386,8 +386,8 @@ def isDefEqNeu : Nat → Env → Ctx → Term → Term → KResult Term
         let okA ← isDefEq fuel env Γ A1 A2 (.sort (.type u1))
         if !okA then .error (.typeMismatch A1 A2)
         else do
-          let okX ← isDefEq fuel env Γ x1 x2 (.ulift u1 v1 A1)
-          if okX then .ok A1 else .error (.typeMismatch x1 x2)
+          let _ ← isDefEqNeu fuel env Γ x1 x2
+          .ok A1
       else .error (.typeMismatch n1 n2)
     | .exfalso A1 _, .exfalso A2 _ => do
       let s ← checkType fuel env Γ A1

@@ -837,12 +837,8 @@ pub fn is_def_eq_neu(
                 )? {
                     return Err(type_mismatch((**a1).clone(), (**a2).clone()));
                 }
-                let ul = Term::ulift(u1.clone(), v1.clone(), (**a1).clone());
-                if is_def_eq(fuel, env, ctx, x1, x2, &ul)? {
-                    Ok((**a1).clone())
-                } else {
-                    Err(type_mismatch((**x1).clone(), (**x2).clone()))
-                }
+                let _ = is_def_eq_neu(fuel, env, ctx, x1, x2)?;
+                Ok((**a1).clone())
             } else {
                 Err(type_mismatch(n1.clone(), n2.clone()))
             }

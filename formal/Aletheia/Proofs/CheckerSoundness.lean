@@ -698,12 +698,9 @@ private theorem checkerSound_all : ∀ fuel, CheckerSound fuel
           | false => simp at hrest
           | true =>
             simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hrest
-            rcases bind_eq_ok hrest with ⟨okX, hokX, hrest2⟩
-            cases okX with
-            | false => simp at hrest2
-            | true =>
-              injection hrest2 with hrest2; subst hrest2
-              exact .uliftDown hc.1 hc.2 (ihEq env Γ _ _ _ hokA) (ihEq env Γ _ _ _ hokX)
+            rcases bind_eq_ok hrest with ⟨xTy, hx, hrest2⟩
+            injection hrest2 with hrest2; subst hrest2
+            exact .uliftDown hc.1 hc.2 (ihEq env Γ _ _ _ hokA) (.neu (ihNeu env Γ _ _ xTy hx))
         · cases h
       · -- exfalso
         rcases bind_eq_ok h with ⟨s, hs, hrest⟩

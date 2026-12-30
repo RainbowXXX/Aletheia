@@ -800,6 +800,87 @@ fn diff_valid_08_cli_binary_parity() {
     );
 }
 
+#[test]
+fn diff_valid_09_ulift_neutral_defeq_regression() {
+    let l1 = Level::succ(Level::Zero);
+    let ul_bool = Term::ulift(Level::Zero, l1.clone(), Term::Bool);
+    let f_ty = Term::pi("b", ty0(), ty1(), Term::Bool, ul_bool.clone());
+    let id_btrue = Term::app(Term::lam("x", Term::Bool, Term::var(0)), Term::BTrue);
+
+    // refl proves `f (id btrue) ~ f btrue` at `ULift 0 1 Bool` when both sides are neutral!
+    let thm_ty = Term::pi(
+        "f",
+        ty1(),
+        USort::SProp,
+        f_ty.clone(),
+        Term::obs_eq(
+            ty1(),
+            ul_bool.clone(),
+            Term::app(Term::var(0), id_btrue),
+            Term::app(Term::var(0), Term::BTrue),
+        ),
+    );
+    let thm_body = Term::lam(
+        "f",
+        f_ty.clone(),
+        Term::refl(ty1(), ul_bool.clone(), Term::app(Term::var(0), Term::BTrue)),
+    );
+
+    // Also verify neutral vs eta-expanded neutral: `f (id btrue) ~ uliftMk (uliftDown (f btrue))`
+    let eta_thm_ty = Term::pi(
+        "f",
+        ty1(),
+        USort::SProp,
+        f_ty.clone(),
+        Term::obs_eq(
+            ty1(),
+            ul_bool.clone(),
+            Term::app(
+                Term::var(0),
+                Term::app(Term::lam("x", Term::Bool, Term::var(0)), Term::BTrue),
+            ),
+            Term::ulift_mk(
+                Level::Zero,
+                l1.clone(),
+                Term::Bool,
+                Term::ulift_down(
+                    Level::Zero,
+                    l1,
+                    Term::Bool,
+                    Term::app(Term::var(0), Term::BTrue),
+                ),
+            ),
+        ),
+    );
+    let eta_thm_body = Term::lam(
+        "f",
+        f_ty,
+        Term::refl(ty1(), ul_bool, Term::app(Term::var(0), Term::BTrue)),
+    );
+
+    assert_both_accept(
+        "valid_09_ulift_neutral_defeq",
+        &[
+            RawDecl::DefDecl {
+                name: "ulift_neutral_eq".to_string(),
+                univ_params: vec![],
+                ty: thm_ty,
+                body: thm_body,
+                is_theorem: true,
+                is_noncomp: false,
+            },
+            RawDecl::DefDecl {
+                name: "ulift_neutral_eta_eq".to_string(),
+                univ_params: vec![],
+                ty: eta_thm_ty,
+                body: eta_thm_body,
+                is_theorem: true,
+                is_noncomp: false,
+            },
+        ],
+    );
+}
+
 // ==================== ADVERSARIAL DIFFERENTIAL SUITE (Rust == Lean == REJECT) ====================
 
 #[test]
@@ -1139,4 +1220,35 @@ fn diff_adversarial_all_rejected_by_both_kernels() {
     assert_both_reject_raw("adv_18a_wrong_version", "(alecore 1)");
     assert_both_reject_raw("adv_18b_unterminated", "(alecore 2 (axiom a () bool false");
     assert_both_reject_raw("adv_18c_bad_nat", "(alecore 2 (def a () bool (var +0) false false))");
+
+    // 19. Distinct neutral ULift terms `f btrue` vs `f bfalse` must be rejected (NOT equal, NOT stack overflow!)
+    let l1 = Level::succ(Level::Zero);
+    let ul_bool = Term::ulift(Level::Zero, l1, Term::Bool);
+    let f_ty = Term::pi("b", ty0(), ty1(), Term::Bool, ul_bool.clone());
+    assert_both_reject(
+        "adv_19_ulift_neutral_neq",
+        &[RawDecl::DefDecl {
+            name: "bad_ulift_neq".to_string(),
+            univ_params: vec![],
+            ty: Term::pi(
+                "f",
+                ty1(),
+                USort::SProp,
+                f_ty.clone(),
+                Term::obs_eq(
+                    ty1(),
+                    ul_bool.clone(),
+                    Term::app(Term::var(0), Term::BTrue),
+                    Term::app(Term::var(0), Term::BFalse),
+                ),
+            ),
+            body: Term::lam(
+                "f",
+                f_ty,
+                Term::refl(ty1(), ul_bool, Term::app(Term::var(0), Term::BTrue)),
+            ),
+            is_theorem: true,
+            is_noncomp: false,
+        }],
+    );
 }
