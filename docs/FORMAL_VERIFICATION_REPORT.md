@@ -58,11 +58,11 @@ cd formal && lake build Aletheia Aletheia.Proofs.Audit aletheia-check
 | `Proofs/Confluence.lean` | 1,946 | Complete De Bruijn algebra + Takahashi `parRedStar_confluence` |
 | `Proofs/CheckerSoundness.lean` | 1,418 | Unconditional zero-assumption `whnf_sound`, `isDefEq_sound`, `isDefEqNeu_sound`, `checkType_sound`, `check_sound`, `infer_sound`, `checkDecl_sound`, `checkDecls_sound`, `whnf_fuel_mono`, `whnf_deterministic`, `checkDecl_no_redef`, `checkDecl_theorem_must_be_sprop`, `whnf_obsEq_sort_poly_neutral` |
 | `Proofs/MetaTheory.lean` | 1,022 | `hasType_ren`, `defEq_ren`, `defEqNeu_ren`, `hasType_weaken`, `defEq_weaken`, `parRed_substLevels`, `parRedStar_substLevels`, `parRedStar_sort_inj`, `obsEq_bool_disj_not_unitS`, `obsEq_ty_disj_not_unitS` |
-| `Proofs/OTTConsistency.lean` | 6,473 | Tarski-OTT denotational model directly on real `Aletheia.Term`: `parRed_denotes`, `parRedStar_denotes`, `hasTypeSmall_sound`, `hasTypeSmall_to_hasType`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj` |
-| `Proofs/Audit.lean` | 176 | Explicit non-vacuous type-signature pins + `#print axioms` for all 31 flagship theorems |
+| `Proofs/OTTConsistency.lean` | 6,735 | Tarski-OTT denotational model directly on real `Aletheia.Term`: `parRed_denotes`, `parRedStar_denotes`, `boolRecType0` large elimination into `Type 0`, `hasTypeSmall_sound`, `hasTypeSmall_to_hasType`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and concrete W-type `Nat` coverage (`natTy_check_ok`, `natTy_hasTypeSmall`, `natZero_hasTypeSmall`, `ott_real_term_nat_zero_neq_one`) |
+| `Proofs/Audit.lean` | 192 | Explicit non-vacuous type-signature pins + `#print axioms` for all 35 flagship theorems |
 
 ### Axiom Audit (`Aletheia/Proofs/Audit.lean`)
-All **31** pinned flagship theorems depend **solely** on Lean 4's standard axioms:
+All **35** pinned flagship theorems depend **solely** on Lean 4's standard axioms:
 ```text
 [propext, Classical.choice, Quot.sound]
 ```
@@ -104,9 +104,9 @@ Executed via `cargo test`:
   - Polymorphic `Type u ~ Type v` neutrality
   - All declaration guards (`Redefinition`, `DuplicateUnivParam`, `UnboundUnivParam`, `TheoremNotSProp`, `NoncomputableTaint`, `FuelExhausted`)
   - `.alecore` v2 S-expression encode/decode round-trip
-- **Cross-kernel differential & adversarial tests (`tests/differential.rs`, 1,142 lines)**: **9 / 9 test functions passed** (running identical `.alecore` v2 programs through **both** the Rust kernel and the compiled Lean 4 binary `formal/.lake/build/bin/aletheia-check`):
-  - **8 valid differential suites**: universe polymorphism + `ULift`, `SProp` + `PropExt`, `W`-type `Nat` + `add` + `2 + 1 = 3`, effective `Quot` (collapsed & diagonal `quotMk btrue ≠ quotMk bfalse`), OTT (`Bool ≠ Unit`, `FunExt`, `Cast`, `CastRefl`), noncomputable rules, structural `Cast` across `Σ`/`ULift`/`W` + `unitRec`, and exact Rust-vs-Lean CLI stdout parity (`OK (N declarations verified)`).
-  - **20 adversarial / negative cases**: bogus `EmptyS`, `btrue ~ bfalse`, `Bool ~ Unit`, `Π ~ Σ`, polymorphic `Type u ~ Type v` collapse, implicit cumulativity (`Bool : Type 1`, `Type 0 : Type 2`), non-`SProp` `theorem`, computable ref to `noncomputable` axiom, redefinition, duplicate/unbound universe params, universe arity mismatch, unbound variable, unknown constant, `wRec` De Bruijn regression, non-respecting `quotRec`, and malformed `.alecore` v1/syntax inputs — **all rejected by both kernels**.
+- **Cross-kernel differential & adversarial tests (`tests/differential.rs`, 1,254 lines)**: **10 / 10 test functions passed** (running identical `.alecore` v2 programs through **both** the Rust kernel and the compiled Lean 4 binary `formal/.lake/build/bin/aletheia-check`):
+  - **9 valid differential suites**: universe polymorphism + `ULift`, `SProp` + `PropExt`, `W`-type `Nat` + `add` + `2 + 1 = 3`, effective `Quot` (collapsed & diagonal `quotMk btrue ≠ quotMk bfalse`), OTT (`Bool ≠ Unit`, `FunExt`, `Cast`, `CastRefl`), noncomputable rules, structural `Cast` across `Σ`/`ULift`/`W` + `unitRec`, exact Rust-vs-Lean CLI stdout parity (`OK (N declarations verified)`), and neutral `ULift` definitional equality (`f (id btrue) == f btrue` & neutral vs η-expanded).
+  - **21 adversarial / negative cases**: bogus `EmptyS`, `btrue ~ bfalse`, `Bool ~ Unit`, `Π ~ Σ`, polymorphic `Type u ~ Type v` collapse, implicit cumulativity (`Bool : Type 1`, `Type 0 : Type 2`), non-`SProp` `theorem`, computable ref to `noncomputable` axiom, redefinition, duplicate/unbound universe params, universe arity mismatch, unbound variable, unknown constant, `wRec` De Bruijn regression, non-respecting `quotRec`, distinct neutral `ULift` terms (`f btrue ≠ f bfalse`), and malformed `.alecore` v1/syntax inputs — **all rejected by both kernels**.
 
 ---
 
@@ -115,7 +115,7 @@ Executed via `cargo test`:
 1. **Fuel-Bounded Partial Correctness**:
    - Both the Lean executable checker (`Check.lean`) and the Rust kernel (`src/check.rs`) are total via explicit `fuel`. Exhausting fuel returns `KernelError::FuelExhausted` and **never** produces a false accept (proved unconditionally in `CheckerSoundness.lean`). Strong normalization / completeness for arbitrary fuel bounds is not claimed.
 2. **Universe-Bounded Semantic Consistency (Gödel Boundary)**:
-   - `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, and `ott_real_term_pi_sigma_disj` are formally proved directly on real `Aletheia.Term` for the closed `{SProp, Type 0}` + `Type 0 : Type 1` fragment (`HasTypeSmall`, embedded into `Spec.HasType` via `hasTypeSmall_to_hasType`). Consistent with Gödel's Second Incompleteness Theorem, full unbounded polymorphic universe hierarchy consistency cannot be proved inside Lean 4 without stronger large-cardinal axioms.
+   - `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and `ott_real_term_nat_zero_neq_one` are formally proved directly on real `Aletheia.Term` for the closed `{SProp, Type 0}` + `Type 0 : Type 1` fragment (`HasTypeSmall`, including `boolRecType0` large elimination of `Bool` into `Type 0` so the concrete W-type `Nat` encoding `natTy` / `natZero` is directly covered, embedded into `Spec.HasType` via `hasTypeSmall_to_hasType`). Consistent with Gödel's Second Incompleteness Theorem, full unbounded polymorphic universe hierarchy consistency cannot be proved inside Lean 4 without stronger large-cardinal axioms.
 3. **Lean-to-Rust Correspondence**:
    - Equivalence between `formal/Aletheia/` and `src/` is established by line-by-line 1-to-1 structural isomorphism (same 37 constructors, same macros, same fuel decrements, same error variants) backed by cross-kernel differential & adversarial testing, rather than a mechanically verified Lean-to-Rust compiler.
 4. **Surface Language Deferred**:

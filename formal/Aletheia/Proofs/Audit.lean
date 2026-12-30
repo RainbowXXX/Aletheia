@@ -139,6 +139,18 @@ example : ∀ t : Term, ¬ HasTypeSmall [] t
       (.pi "_" .type0 .type0 .bool .bool) (.sigma "_" .type0 .type0 .bool .bool)) :=
   ott_real_term_pi_sigma_disj
 
+example : Check.check 64 Env.empty [] natTy (.sort .type0) = .ok () :=
+  natTy_check_ok
+
+example : HasTypeSmall [] natTy (.sort .type0) :=
+  natTy_hasTypeSmall
+
+example : HasTypeSmall [] natZero natTy :=
+  natZero_hasTypeSmall
+
+example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq .type0 natTy natZero (natSucc natZero)) :=
+  ott_real_term_nat_zero_neq_one
+
 -- ==================== 6. Axiom Footprint Audit ====================
 
 #print axioms Level.leq_iff_eval
@@ -172,5 +184,9 @@ example : ∀ t : Term, ¬ HasTypeSmall [] t
 #print axioms ott_real_term_ty_disj
 #print axioms ott_real_term_sprop_bool_disj
 #print axioms ott_real_term_pi_sigma_disj
+#print axioms natTy_check_ok
+#print axioms natTy_hasTypeSmall
+#print axioms natZero_hasTypeSmall
+#print axioms ott_real_term_nat_zero_neq_one
 
 end Aletheia.Audit

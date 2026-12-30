@@ -1093,6 +1093,12 @@ inductive Denotes : SemEnv → Term → SemVal → Prop where
       Denotes ρ sc ⟨.ty0 ⟨Bool, .bool⟩, ⟨b⟩⟩ →
       Denotes ρ (.boolRec ms m onT onF sc)
         ⟨mf.eval vm b, Bool.casesOn (motive := fun x => SemEl (mf.eval vm x)) b vf vt⟩
+  | boolRecType0 {ρ l m onT onF sc} {cT cF : U0} {b : Bool} :
+      level0 l = 1 →
+      Denotes ρ onT ⟨.sort0, cT⟩ →
+      Denotes ρ onF ⟨.sort0, cF⟩ →
+      Denotes ρ sc ⟨.ty0 ⟨Bool, .bool⟩, ⟨b⟩⟩ →
+      Denotes ρ (.boolRec (.type l) m onT onF sc) ⟨.sort0, Bool.casesOn b cF cT⟩
   -- Well-founded trees (`W`-types in `Type 0`)
   | wType {ρ u A B} {cA : U0} {cB : cA.1 → U0} :
       level0 u = 0 →
@@ -1279,6 +1285,9 @@ theorem denotes_ren {ρ ρ' : SemEnv} {r : Nat → Nat} {t : Term} {sv : SemVal}
   | .boolRec mf hm ht hf hsc =>
     (renTerm_boolRec r _ _ _ _ _).symm ▸
       .boolRec mf (denotes_ren hm hρ) (denotes_ren ht hρ) (denotes_ren hf hρ) (denotes_ren hsc hρ)
+  | .boolRecType0 hl ht hf hsc =>
+    (renTerm_boolRec r _ _ _ _ _).symm ▸
+      .boolRecType0 hl (denotes_ren ht hρ) (denotes_ren hf hρ) (denotes_ren hsc hρ)
   | .wType hu hA hB =>
     (renTerm_wType r _ _ _).symm ▸ .wType hu (denotes_ren hA hρ) (denotes_ren hB hρ)
   | .sup hu hA hB ha hf =>
@@ -1419,6 +1428,9 @@ theorem denotes_sub {ρ ρ' : SemEnv} {σ : Nat → Term} {t : Term} {sv : SemVa
   | .boolRec mf hm ht hf hsc =>
     (subTerm_boolRec σ _ _ _ _ _).symm ▸
       .boolRec mf (denotes_sub hm hσ) (denotes_sub ht hσ) (denotes_sub hf hσ) (denotes_sub hsc hσ)
+  | .boolRecType0 hl ht hf hsc =>
+    (subTerm_boolRec σ _ _ _ _ _).symm ▸
+      .boolRecType0 hl (denotes_sub ht hσ) (denotes_sub hf hσ) (denotes_sub hsc hσ)
   | .wType hu hA hB =>
     (subTerm_wType σ _ _ _).symm ▸ .wType hu (denotes_sub hA hσ) (denotes_sub hB hσ)
   | .sup hu hA hB ha hf =>
@@ -1680,13 +1692,30 @@ private theorem inv_bfalse {ρ sv} (hns : ∀ P, sv.1 ≠ .sprop P) (h : Denotes
     sv = ⟨.ty0 ⟨Bool, .bool⟩, ⟨false⟩⟩ := by
   cases h with | spropTrue _ => exact absurd rfl (hns _) | bfalse => rfl
 private theorem inv_boolRec {ρ ms m onT onF sc sv} (hns : ∀ P, sv.1 ≠ .sprop P)
+    (hms : ms = .sprop ∨ ∃ l, ms = .type l ∧ level0 l = 0)
     (h : Denotes ρ (.boolRec ms m onT onF sc) sv) :
     ∃ (Sm : SemTy) (mf : MotiveForm ms ⟨Bool, .bool⟩ Sm) (vm : SemEl Sm)
       (vt : SemEl (mf.eval vm true)) (vf : SemEl (mf.eval vm false)) (b : Bool),
       Denotes ρ m ⟨Sm, vm⟩ ∧ Denotes ρ onT ⟨mf.eval vm true, vt⟩ ∧
       Denotes ρ onF ⟨mf.eval vm false, vf⟩ ∧ Denotes ρ sc ⟨.ty0 ⟨Bool, .bool⟩, ⟨b⟩⟩ ∧
       sv = ⟨mf.eval vm b, Bool.casesOn (motive := fun x => SemEl (mf.eval vm x)) b vf vt⟩ := by
-  cases h with | spropTrue _ => exact absurd rfl (hns _) | boolRec mf hm ht hf hsc => exact ⟨_, mf, _, _, _, _, hm, ht, hf, hsc, rfl⟩
+  cases h with
+  | spropTrue _ => exact absurd rfl (hns _)
+  | boolRec mf hm ht hf hsc => exact ⟨_, mf, _, _, _, _, hm, ht, hf, hsc, rfl⟩
+  | boolRecType0 hl _ _ _ =>
+    rcases hms with hEq | ⟨_, hEq, h0⟩
+    · cases hEq
+    · cases hEq; omega
+private theorem inv_boolRecType0 {ρ l m onT onF sc sv} (hns : ∀ P, sv.1 ≠ .sprop P)
+    (hl : level0 l = 1) (h : Denotes ρ (.boolRec (.type l) m onT onF sc) sv) :
+    ∃ (cT cF : U0) (b : Bool),
+      Denotes ρ onT ⟨.sort0, cT⟩ ∧ Denotes ρ onF ⟨.sort0, cF⟩ ∧
+      Denotes ρ sc ⟨.ty0 ⟨Bool, .bool⟩, ⟨b⟩⟩ ∧
+      sv = ⟨.sort0, Bool.casesOn b cF cT⟩ := by
+  cases h with
+  | spropTrue _ => exact absurd rfl (hns _)
+  | boolRec mf _ _ _ _ => cases mf with | ty0 _ h0 _ => omega
+  | boolRecType0 _ ht hf hsc => exact ⟨_, _, _, ht, hf, hsc, rfl⟩
 private theorem inv_wType {ρ u A B sv} (hns : ∀ P, sv.1 ≠ .sprop P) (h : Denotes ρ (.wType u A B) sv) :
     ∃ (cA : U0) (cB : cA.1 → U0), level0 u = 0 ∧ Denotes ρ A ⟨.sort0, cA⟩ ∧
       Denotes ρ B ⟨.famT0 cA (fun _ => .sort0), cB⟩ ∧
@@ -1969,12 +1998,23 @@ theorem denotes_valEq {ρ : SemEnv} {t : Term} {sv1 sv2 : SemVal}
     rcases semTy_sprop_dec sv2.1 with ⟨P2, hP2⟩ | hns2
     · exact valEq_sprop_r hP2
     · rw [inv_bfalse hns2 h2]; exact .eq _
-  | .boolRec mf1 hm1 ht1 hf1 hsc1 => by
+  | .boolRec (ms := ms) mf1 hm1 ht1 hf1 hsc1 => by
     rcases semTy_sprop_dec sv2.1 with ⟨P2, hP2⟩ | hns2
     · exact valEq_sprop_r hP2
-    · obtain ⟨_, mf2, _, _, _, _, hm2, ht2, hf2, hsc2, rfl⟩ := inv_boolRec hns2 h2
+    · have hms1 : ms = USort.sprop ∨ ∃ l, ms = USort.type l ∧ level0 l = 0 := by
+        cases mf1 with
+        | sprop _ => exact Or.inl rfl
+        | ty0 l hl _ => exact Or.inr ⟨l, rfl, hl⟩
+      obtain ⟨_, mf2, _, _, _, _, hm2, ht2, hf2, hsc2, rfl⟩ := inv_boolRec hns2 hms1 h2
       obtain ⟨hSm, hmf⟩ := MotiveForm.unique mf1 mf2; cases hSm; cases hmf
       have hm := valEqV_same (denotes_valEq hm1 hm2); cases hm
+      have ht := valEqV_same (denotes_valEq ht1 ht2); cases ht
+      have hf := valEqV_same (denotes_valEq hf1 hf2); cases hf
+      have hsc := valEqV_same (denotes_valEq hsc1 hsc2); cases hsc; exact .eq _
+  | .boolRecType0 hl1 ht1 hf1 hsc1 => by
+    rcases semTy_sprop_dec sv2.1 with ⟨P2, hP2⟩ | hns2
+    · exact valEq_sprop_r hP2
+    · obtain ⟨_, _, _, ht2, hf2, hsc2, rfl⟩ := inv_boolRecType0 hns2 hl1 h2
       have ht := valEqV_same (denotes_valEq ht1 ht2); cases ht
       have hf := valEqV_same (denotes_valEq hf1 hf2); cases hf
       have hsc := valEqV_same (denotes_valEq hsc1 hsc2); cases hsc; exact .eq _
@@ -3277,22 +3317,36 @@ private theorem parRed_denotes_both {t t' : Term} (hred : ParRed Env.empty t t')
     have ihf := parRed_denotes_both hrf; have ihsc := parRed_denotes_both hrsc
     refine mkBoth_nonTy rfl
       (fun ρ sv hns hD => ?_)
-    obtain ⟨_, mf, _, _, _, _, hm, ht, hf, hsc, rfl⟩ := inv_boolRec hns hD
-    exact .boolRec mf (ihm.1 _ _ hm) (iht.1 _ _ ht) (ihf.1 _ _ hf) (ihsc.1 _ _ hsc)
+    cases hD with
+    | spropTrue _ => exact absurd rfl (hns _)
+    | boolRec mf hm ht hf hsc =>
+      exact .boolRec mf (ihm.1 _ _ hm) (iht.1 _ _ ht) (ihf.1 _ _ hf) (ihsc.1 _ _ hsc)
+    | boolRecType0 hl ht hf hsc =>
+      exact .boolRecType0 hl (iht.1 _ _ ht) (ihf.1 _ _ hf) (ihsc.1 _ _ hsc)
   | .betaBoolTrue hrt => by
     have iht := parRed_denotes_both hrt
     refine mkBoth_nonTy rfl
       (fun ρ sv hns hD => ?_)
-    obtain ⟨_, _, _, _, _, b, _, ht, _, hsc, rfl⟩ := inv_boolRec hns hD
-    have hb : b = true := congrArg ULift.down (denotes_unique hsc .btrue)
-    subst hb; exact iht.1 _ _ ht
+    cases hD with
+    | spropTrue _ => exact absurd rfl (hns _)
+    | @boolRec _ _ _ _ _ _ _ _ _ _ _ b _ ht _ hsc =>
+      have hb : b = true := congrArg ULift.down (denotes_unique hsc .btrue)
+      subst hb; exact iht.1 _ _ ht
+    | @boolRecType0 _ _ _ _ _ _ _ _ b _ ht _ hsc =>
+      have hb : b = true := congrArg ULift.down (denotes_unique hsc .btrue)
+      subst hb; exact iht.1 _ _ ht
   | .betaBoolFalse hrf => by
     have ihf := parRed_denotes_both hrf
     refine mkBoth_nonTy rfl
       (fun ρ sv hns hD => ?_)
-    obtain ⟨_, _, _, _, _, b, _, _, hf, hsc, rfl⟩ := inv_boolRec hns hD
-    have hb : b = false := congrArg ULift.down (denotes_unique hsc .bfalse)
-    subst hb; exact ihf.1 _ _ hf
+    cases hD with
+    | spropTrue _ => exact absurd rfl (hns _)
+    | @boolRec _ _ _ _ _ _ _ _ _ _ _ b _ _ hf hsc =>
+      have hb : b = false := congrArg ULift.down (denotes_unique hsc .bfalse)
+      subst hb; exact ihf.1 _ _ hf
+    | @boolRecType0 _ _ _ _ _ _ _ _ b _ _ hf hsc =>
+      have hb : b = false := congrArg ULift.down (denotes_unique hsc .bfalse)
+      subst hb; exact ihf.1 _ _ hf
   | .wType hrA hrB => by
     have ihA := parRed_denotes_both hrA; have ihB := parRed_denotes_both hrB
     refine mkBoth_nonTy rfl
@@ -4015,6 +4069,17 @@ inductive HasTypeSmall : Ctx → Term → Term → Prop where
       HasTypeSmall Γ onF (.app m .bfalse) →
       HasTypeSmall Γ sc .bool →
       HasTypeSmall Γ (.boolRec ms m onT onF sc) (.app m sc)
+  /-- Large elimination of `Bool` into small types (`Type 0`, with motive sort `ms = Type 1`). -/
+  | boolRecType0 {Γ : Ctx} {l l0 : Level} {m onT onF sc : Term} :
+      level0 l = 1 → level0 l0 = 0 →
+      HasType Env.empty Γ m (.pi "_" .type0 (.type (.succ l)) .bool (.sort (.type l))) →
+      ParRedStar Env.empty (.app m .btrue) (.sort (.type l0)) →
+      ParRedStar Env.empty (.app m .bfalse) (.sort (.type l0)) →
+      ParRedStar Env.empty (.app m sc) (.sort (.type l0)) →
+      HasTypeSmall Γ onT (.sort (.type l0)) →
+      HasTypeSmall Γ onF (.sort (.type l0)) →
+      HasTypeSmall Γ sc .bool →
+      HasTypeSmall Γ (.boolRec (.type l) m onT onF sc) (.sort (.type l0))
   | wType {Γ : Ctx} {u : Level} {A B : Term} :
       level0 u = 0 →
       HasTypeSmall Γ A (.sort (.type u)) →
@@ -4165,6 +4230,15 @@ inductive DefEqSmall : Ctx → Term → Term → Term → Prop where
       DefEqSmall Γ l1 l2 A1 →
       DefEqSmall Γ r1 r2 A1 →
       DefEqSmall Γ (.obsEq s1 A1 l1 r1) (.obsEq s2 A2 l2 r2) (.sort s)
+  | boolRecType0 {Γ : Ctx} {l1 l2 l0 : Level} {m1 t1 f1 sc1 m2 t2 f2 sc2 : Term} :
+      level0 l1 = 1 → level0 l0 = 0 → l1.eqv l2 = true →
+      DefEq Env.empty Γ m1 m2 (.pi "_" .type0 (.type (.succ l1)) .bool (.sort (.type l1))) →
+      ParRedStar Env.empty (.app m1 .btrue) (.sort (.type l0)) →
+      ParRedStar Env.empty (.app m1 .bfalse) (.sort (.type l0)) →
+      DefEqSmall Γ t1 t2 (.sort (.type l0)) →
+      DefEqSmall Γ f1 f2 (.sort (.type l0)) →
+      DefEqSmall Γ sc1 sc2 .bool →
+      DefEqSmall Γ (.boolRec (.type l1) m1 t1 f1 sc1) (.boolRec (.type l2) m2 t2 f2 sc2) (.sort (.type l0))
   | neu {Γ : Ctx} {n1 n2 A T : Term} :
       DefEqNeuSmall Γ n1 n2 T → DefEqSmall Γ n1 n2 A
 
@@ -4205,6 +4279,7 @@ inductive DefEqNeuSmall : Ctx → Term → Term → Term → Prop where
       DefEqSmall Γ sc1 sc2 .empty →
       DefEqNeuSmall Γ (.emptyRec ms1 m1 sc1) (.emptyRec ms2 m2 sc2) (.app m1 sc1)
   | boolRec {Γ : Ctx} {ms1 ms2 : USort} {m1 t1 f1 sc1 m2 t2 f2 sc2 : Term} :
+      SmallSort0 ms1 →
       ms1.eqv ms2 = true →
       DefEqSmall Γ m1 m2 (.pi "_" .type0 ms1.sortOf .bool (.sort ms1)) →
       DefEqSmall Γ t1 t2 (.app m1 .btrue) →
@@ -4270,6 +4345,13 @@ theorem hasTypeSmall_to_hasType {Γ t A} (h : HasTypeSmall Γ t A) : HasType Env
   | .bfalse Γ => .bfalse Γ
   | .boolRec _ hm ht hf hsc =>
     .boolRec (hasTypeSmall_to_hasType hm) (hasTypeSmall_to_hasType ht) (hasTypeSmall_to_hasType hf) (hasTypeSmall_to_hasType hsc)
+  | .boolRecType0 _ _ hm hmT hmF hmSc ht hf hsc =>
+    .convRed
+      (.boolRec hm
+        (.conv (hasTypeSmall_to_hasType ht) (.app hm (.btrue _)) (.redR hmT (.refl _ _ _)))
+        (.conv (hasTypeSmall_to_hasType hf) (.app hm (.bfalse _)) (.redR hmF (.refl _ _ _)))
+        (hasTypeSmall_to_hasType hsc))
+      hmSc
   | .wType _ hA hB => .wType (hasTypeSmall_to_hasType hA) (hasTypeSmall_to_hasType hB)
   | .sup _ hW ha hf => .sup (hasTypeSmall_to_hasType hW) (hasTypeSmall_to_hasType ha) (hasTypeSmall_to_hasType hf)
   | .wRec _ _ hW hm hst hsc =>
@@ -4319,6 +4401,11 @@ theorem defEqSmall_to_defEq {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) : DefEq Env
   | .wTypeEq hu hA hB => .wTypeEq hu (defEqSmall_to_defEq hA) (defEqSmall_to_defEq hB)
   | .quotEq hu hA hR => .quotEq hu (defEqSmall_to_defEq hA) (defEqSmall_to_defEq hR)
   | .obsEqCong hs hA hl hr => .obsEqCong hs (defEqSmall_to_defEq hA) (defEqSmall_to_defEq hl) (defEqSmall_to_defEq hr)
+  | .boolRecType0 _ _ hleq hm hmT hmF ht hf hsc =>
+    .neu (.boolRec hleq hm
+      (.redTy hmT (defEqSmall_to_defEq ht))
+      (.redTy hmF (defEqSmall_to_defEq hf))
+      (defEqSmall_to_defEq hsc))
   | .neu hn => .neu (defEqNeuSmall_to_defEqNeu hn)
 
 theorem defEqNeuSmall_to_defEqNeu {Γ n1 n2 T} (h : DefEqNeuSmall Γ n1 n2 T) : DefEqNeu Env.empty Γ n1 n2 T :=
@@ -4331,7 +4418,7 @@ theorem defEqNeuSmall_to_defEqNeu {Γ n1 n2 T} (h : DefEqNeuSmall Γ n1 n2 T) : 
   | .exfalso hA1 hEq => .exfalso (hasTypeSmall_to_hasType hA1) (defEqSmall_to_defEq hEq)
   | .unitRec hm hme ho hsc => .unitRec hm (defEqSmall_to_defEq hme) (defEqSmall_to_defEq ho) (defEqSmall_to_defEq hsc)
   | .emptyRec hm hme hsc => .emptyRec hm (defEqSmall_to_defEq hme) (defEqSmall_to_defEq hsc)
-  | .boolRec hm hme ht hf hsc =>
+  | .boolRec _ hm hme ht hf hsc =>
     .boolRec hm (defEqSmall_to_defEq hme) (defEqSmall_to_defEq ht) (defEqSmall_to_defEq hf) (defEqSmall_to_defEq hsc)
   | .wRec hu hm hA hB hme hst hsc =>
     .wRec hu hm (defEqSmall_to_defEq hA) (defEqSmall_to_defEq hB) (defEqSmall_to_defEq hme)
@@ -5388,6 +5475,16 @@ theorem hasTypeSmall_sound {Γ t A} (h : HasTypeSmall Γ t A) :
       exact Or.inl ⟨mf.eval vm vsc, denotesTy_app_motive mf hmD hscD,
         Bool.rec (motive := fun b => SemEl (mf.eval vm b)) vf vt vsc,
         .boolRec mf hmD htD hfD hscD⟩
+  | .boolRecType0 hl hl0 _ _ _ _ ht hf hsc =>
+    have iht := hasTypeSmall_sound ht
+    have ihf := hasTypeSmall_sound hf
+    have ihsc := hasTypeSmall_sound hsc
+    fun ρ hΓ => by
+      obtain ⟨cT, htD⟩ := semHasType_ty0_code hl0 (iht ρ hΓ)
+      obtain ⟨cF, hfD⟩ := semHasType_ty0_code hl0 (ihf ρ hΓ)
+      obtain ⟨⟨vsc⟩, hscD⟩ := semHasType_val (ihsc ρ hΓ) (.ty0 .bool)
+      exact Or.inl ⟨.sort0, .sort0 hl0, Bool.casesOn vsc cF cT,
+        .boolRecType0 hl htD hfD hscD⟩
   | .wType (u := u) (A := A) hu hA hB =>
     have ihA := hasTypeSmall_sound hA; have ihB := hasTypeSmall_sound hB
     fun ρ hΓ => by
@@ -5923,6 +6020,28 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
            | sprop h2' => have hP := ULift.up.inj (hVal _ _ _ h1' h2'); rw [hP]
            | ty0 h2' => obtain ⟨_, _, _, _, _, _, _, heq⟩ := inv_obsEq (fun _ e => by cases e) h2'; cases heq
          | ty0 h1' => obtain ⟨_, _, _, _, _, _, _, heq⟩ := inv_obsEq (fun _ e => by cases e) h1'; cases heq⟩
+  | .boolRecType0 hl1 hl0 hleq _ _ _ ht hf hsc =>
+    have iht0 := defEqSmall_sound ht; have ihf0 := defEqSmall_sound hf; have ihsc0 := defEqSmall_sound hsc
+    fun ρ hΓ =>
+      let iht := iht0 ρ hΓ; let ihf := ihf0 ρ hΓ; let ihsc := ihsc0 ρ hΓ
+      have hl2 : level0 _ = 1 := by rw [← level0_eq_of_eqv hleq]; exact hl1
+      have hVal : ∀ S v1 v2, Denotes ρ (.boolRec _ _ _ _ _) ⟨S, v1⟩ → Denotes ρ (.boolRec _ _ _ _ _) ⟨S, v2⟩ → v1 = v2 := by
+        intro S v1 v2 h1 h2
+        rcases semTy_sprop_dec S with ⟨P, hP⟩ | hns
+        · subst hP; cases v1 with | up p1 => cases v2 with | up p2 => cases p1; cases p2; rfl
+        · obtain ⟨cT1, cF1, b1, ht1, hf1, hsc1, heq1⟩ := inv_boolRecType0 hns hl1 h1
+          have hS : S = .sort0 := congrArg Sigma.fst heq1; subst hS
+          have hv1 : v1 = Bool.casesOn b1 cF1 cT1 := @sigma_snd_eq SemTy SemEl .sort0 _ _ heq1; subst hv1
+          obtain ⟨cT2, cF2, b2, ht2, hf2, hsc2, heq2⟩ := inv_boolRecType0 hns hl2 h2
+          have hv2 : v2 = Bool.casesOn b2 cF2 cT2 := @sigma_snd_eq SemTy SemEl .sort0 _ _ heq2; subst hv2
+          have hb := ULift.up.inj (ihsc.1 (.ty0 ⟨Bool, .bool⟩) ⟨b1⟩ ⟨b2⟩ (.ty0 .bool) hsc1 hsc2); subst hb
+          have hcT := semDefEq_at_ty0_eq hl0 iht ht1 ht2; subst hcT
+          have hcF := semDefEq_at_ty0_eq hl0 ihf hf1 hf2; subst hcF
+          rfl
+      ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
+       fun l S1 S2 hr hl1' _ _ => by
+         have hEq := parRedStar_sort_eq_self hr
+         cases hEq; omega⟩
   | .neu hn =>
     have ih0 := defEqNeuSmall_sound hn
     fun ρ hΓ =>
@@ -6183,19 +6302,27 @@ theorem defEqNeuSmall_sound {Γ n1 n2 T} (h : DefEqNeuSmall Γ n1 n2 T) :
       rcases semTy_sprop_dec S with ⟨P, hP⟩ | hns
       · subst hP; cases v1 with | up p1 => cases v2 with | up p2 => cases p1; cases p2; rfl
       · cases h1 with | spropTrue _ => exact absurd rfl (hns _) | @emptyRec _ _ _ _ _ _ _ v _ _ => exact PEmpty.elim v⟩
-  | .boolRec hms hm ht hf hsc =>
+  | .boolRec (ms1 := ms1) (ms2 := ms2) hsm1 hms hm ht hf hsc =>
     have ihm0 := defEqSmall_sound hm; have iht0 := defEqSmall_sound ht
     have ihf0 := defEqSmall_sound hf; have ihsc0 := defEqSmall_sound hsc
+    have hsm2 : SmallSort0 ms2 := by
+      rcases hsm1 with rfl | ⟨l1, rfl, hl1⟩
+      · cases ms2 with
+        | sprop => exact Or.inl rfl
+        | type _ => simp [USort.eqv] at hms
+      · cases ms2 with
+        | sprop => simp [USort.eqv] at hms
+        | type l2 => exact Or.inr ⟨l2, rfl, by rw [← level0_eq_of_eqv hms]; exact hl1⟩
     fun ρ hΓ =>
       let ihm := ihm0 ρ hΓ; let iht := iht0 ρ hΓ; let ihf := ihf0 ρ hΓ; let ihsc := ihsc0 ρ hΓ
     ⟨fun S v1 hns h1 => by
-      obtain ⟨Sm, mf, vm, _, _, vsc, hm1, _, _, hsc1, heq1⟩ := inv_boolRec hns h1
+      obtain ⟨Sm, mf, vm, _, _, vsc, hm1, _, _, hsc1, heq1⟩ := inv_boolRec hns hsm1 h1
       have hS : S = mf.eval vm vsc := congrArg Sigma.fst heq1; subst hS
       exact denotesTy_app_motive mf hm1 hsc1,
      fun S1 S2 v1 v2 hns1 hns2 h1 h2 => by
-      obtain ⟨Sm1, mf1, vm1, _, _, vsc1, hm1, _, _, hsc1, heq1⟩ := inv_boolRec hns1 h1
+      obtain ⟨Sm1, mf1, vm1, _, _, vsc1, hm1, _, _, hsc1, heq1⟩ := inv_boolRec hns1 hsm1 h1
       have hS1 : S1 = mf1.eval vm1 vsc1 := congrArg Sigma.fst heq1; subst hS1
-      obtain ⟨Sm2, mf2, vm2, _, _, vsc2, hm2, _, _, hsc2, heq2⟩ := inv_boolRec hns2 h2
+      obtain ⟨Sm2, mf2, vm2, _, _, vsc2, hm2, _, _, hsc2, heq2⟩ := inv_boolRec hns2 hsm2 h2
       have hS2 : S2 = mf2.eval vm2 vsc2 := congrArg Sigma.fst heq2; subst hS2
       cases mf1 with
       | sprop _ => exact absurd rfl (hns1 _)
@@ -6213,11 +6340,11 @@ theorem defEqNeuSmall_sound {Γ n1 n2 T} (h : DefEqNeuSmall Γ n1 n2 T) :
      fun S v1 v2 h1 h2 => by
       rcases semTy_sprop_dec S with ⟨P, hP⟩ | hns
       · subst hP; cases v1 with | up p1 => cases v2 with | up p2 => cases p1; cases p2; rfl
-      · obtain ⟨Sm1, mf1, vm1, vt1, vf1, vsc1, hm1, ht1, hf1, hsc1, heq1⟩ := inv_boolRec hns h1
+      · obtain ⟨Sm1, mf1, vm1, vt1, vf1, vsc1, hm1, ht1, hf1, hsc1, heq1⟩ := inv_boolRec hns hsm1 h1
         have hS : S = mf1.eval vm1 vsc1 := congrArg Sigma.fst heq1; subst hS
         have hv1 : v1 = Bool.rec (motive := fun b => SemEl (mf1.eval vm1 b)) vf1 vt1 vsc1 :=
           @sigma_snd_eq SemTy SemEl _ _ _ heq1; subst hv1
-        obtain ⟨Sm2, mf2, vm2, vt2, vf2, vsc2, hm2, ht2, hf2, hsc2, heq2⟩ := inv_boolRec hns h2
+        obtain ⟨Sm2, mf2, vm2, vt2, vf2, vsc2, hm2, ht2, hf2, hsc2, heq2⟩ := inv_boolRec hns hsm2 h2
         cases mf1 with
         | sprop _ => exact absurd rfl (hns _)
         | ty0 lm1 hlm1 _ =>
@@ -6469,5 +6596,133 @@ theorem ott_real_term_pi_sigma_disj :
     .sprop (.obsEq (s := .type (.succ .zero)) (S := .sort0) rfl (.sort0 rfl) hPi hSig)
   obtain ⟨⟨⟨heq⟩⟩, _⟩ := semHasType_val (hasTypeSmall_sound ht emptySemEnv (semCtx_nil _)) hObs
   exact u0_ne_of_tag (by simp [Code0.tag]) heq
+
+-- ==================== 7. Concrete W-Type `Nat` Encoding Coverage (Matching Rust Tests 1-to-1) ====================
+
+/-- Exact Lean mirror of `nat_b_fam` from `tests/whitebox.rs` & `tests/differential.rs`. -/
+def natBFam : Term :=
+  .lam "b" .bool
+    (.boolRec (.type (.succ .zero))
+      (.lam "_" .bool (.sort .type0))
+      .unit .empty (.var 0))
+
+/-- Exact Lean mirror of `nat_type` (`W 0 Bool natBFam`) from `tests/whitebox.rs` & `tests/differential.rs`. -/
+def natTy : Term :=
+  .wType .zero .bool natBFam
+
+/-- Exact Lean mirror of `nat_zero` from `tests/whitebox.rs` & `tests/differential.rs`. -/
+def natZero : Term :=
+  .sup .zero .bool natBFam .bfalse
+    (.lam "e" .empty
+      (.emptyRec .type0 (.lam "_" .empty (natTy.shift 1 0)) (.var 0)))
+
+/-- Exact Lean mirror of `nat_succ` from `tests/whitebox.rs` & `tests/differential.rs`. -/
+def natSucc (n : Term) : Term :=
+  .sup .zero .bool natBFam .btrue (.lam "_" .unit (n.shift 1 0))
+
+/-- The executable checker accepts `natTy : Type 0`. -/
+theorem natTy_check_ok : Check.check 64 Env.empty [] natTy (.sort .type0) = .ok () := rfl
+
+private theorem parRedStar_const_type0 (x : Term) :
+    ParRedStar Env.empty (.app (.lam "_" .bool (.sort .type0)) x) (.sort .type0) :=
+  .step (.betaPi (.sort _) (parRed_refl _ _)) (.refl _)
+
+/-- Helper: `natBFam : Bool → Type 0` in ANY context `Γ` within `HasTypeSmall`. -/
+private theorem natBFam_hasTypeSmall_ctx (Γ : Ctx) :
+    HasTypeSmall Γ natBFam (.pi "_" .type0 (.type (.succ .zero)) .bool (.sort .type0)) := by
+  have hDom0 : SmallPiDom .type0 .bool := Or.inl (Or.inr ⟨.zero, rfl, rfl⟩)
+  have hSort1 : SmallSort1 (.type (.succ .zero)) := Or.inr ⟨.succ .zero, rfl, Nat.le_refl 1⟩
+  have hSort0 : SmallSort0 .type0 := Or.inr ⟨.zero, rfl, rfl⟩
+  have hm : HasType Env.empty (.bool :: Γ) (.lam "_" .bool (.sort .type0))
+      (.pi "_" .type0 (.type (.succ (.succ .zero))) .bool (.sort (.type (.succ .zero)))) :=
+    .lam (.bool _) (.sort _ .type0) (.sort _ (.type (.succ .zero)))
+  have hVar0 : HasTypeSmall (.bool :: Γ) (.var 0) .bool :=
+    HasTypeSmall.var (ix := 0) (A := .bool) rfl
+  have hBody : HasTypeSmall (.bool :: Γ)
+      (.boolRec (.type (.succ .zero)) (.lam "_" .bool (.sort .type0)) .unit .empty (.var 0))
+      (.sort .type0) :=
+    .boolRecType0 rfl rfl hm
+      (parRedStar_const_type0 .btrue)
+      (parRedStar_const_type0 .bfalse)
+      (parRedStar_const_type0 (.var 0))
+      (.unit _) (.empty _) hVar0
+  exact .conv (s := .type (.succ .zero)) hSort1
+    (.lam hDom0 hSort1 (.bool _) hBody (.sort _ hSort0))
+    (.pi hDom0 hSort1 (.bool _) (.sort _ hSort0))
+    (.pi hDom0 hSort1 (.bool _) (.sort _ hSort0))
+    (.piEq rfl rfl (.refl _ _ _) (.refl _ _ _))
+
+/-- Helper: `natTy : Type 0` in ANY context `Γ` within `HasTypeSmall`. -/
+theorem natTy_hasTypeSmall_ctx (Γ : Ctx) : HasTypeSmall Γ natTy (.sort .type0) :=
+  .wType rfl (.bool _) (natBFam_hasTypeSmall_ctx Γ)
+
+/-- `natTy` is directly covered by `HasTypeSmall` (via `boolRecType0` large elimination). -/
+theorem natTy_hasTypeSmall : HasTypeSmall [] natTy (.sort .type0) :=
+  natTy_hasTypeSmall_ctx []
+
+/-- `natZero : natTy` is covered by `HasTypeSmall`. -/
+theorem natZero_hasTypeSmall : HasTypeSmall [] natZero natTy := by
+  have hDomE : SmallPiDom .type0 .empty := Or.inl (Or.inr ⟨.zero, rfl, rfl⟩)
+  have hDomApp : SmallPiDom .type0 (.app natBFam .bfalse) := Or.inl (Or.inr ⟨.zero, rfl, rfl⟩)
+  have hSort0_1 : SmallSort1 .type0 := Or.inr ⟨.zero, rfl, Nat.zero_le 1⟩
+  have hSort1 : SmallSort1 (.type (.succ .zero)) := Or.inr ⟨.succ .zero, rfl, Nat.le_refl 1⟩
+  have hSort0 : SmallSort0 .type0 := Or.inr ⟨.zero, rfl, rfl⟩
+  have hbf : ParRedStar Env.empty (.app natBFam .bfalse) .empty :=
+    .step (.betaPi (.boolRec (.lam (parRed_refl _ _) (.sort _)) .unit .empty (parRed_refl _ _)) .bfalse)
+      (.step (.betaBoolFalse .empty) (.refl _))
+  have hNatShift : ∀ Γ, HasTypeSmall Γ (natTy.shift 1 0) (.sort .type0) := fun Γ => by
+    have heq : natTy.shift 1 0 = natTy := rfl
+    rw [heq]; exact natTy_hasTypeSmall_ctx Γ
+  have hMotive : HasTypeSmall [.empty] (.lam "_" .empty (natTy.shift 1 0))
+      (.pi "_" .type0 (.type (.succ .zero)) .empty (.sort .type0)) :=
+    .lam hDomE hSort1 (.empty _) (hNatShift _) (.sort _ hSort0)
+  have hVarE : HasTypeSmall [.empty] (.var 0) .empty :=
+    HasTypeSmall.var (ix := 0) (A := .empty) rfl
+  have hBody : HasTypeSmall [.empty]
+      (.emptyRec .type0 (.lam "_" .empty (natTy.shift 1 0)) (.var 0)) (natTy.shift 1 0) :=
+    .convRed
+      (.emptyRec hSort0 hMotive hVarE)
+      (.step (.betaPi (parRed_refl _ _) (parRed_refl _ _)) (.refl _))
+  have hAppTy : HasTypeSmall [] (.app natBFam .bfalse) (.sort .type0) :=
+    .app (natBFam_hasTypeSmall_ctx []) (.bfalse _)
+  have hf : HasTypeSmall []
+      (.lam "e" .empty (.emptyRec .type0 (.lam "_" .empty (natTy.shift 1 0)) (.var 0)))
+      (.pi "_" .type0 .type0 (.app natBFam .bfalse) (natTy.shift 1 0)) :=
+    .conv (s := .type0) hSort0_1
+      (.lam hDomE hSort0_1 (.empty _) hBody (hNatShift _))
+      (.pi hDomE hSort0_1 (.empty _) (hNatShift _))
+      (.pi hDomApp hSort0_1 hAppTy (hNatShift _))
+      (.piEq rfl rfl (.redR hbf (.refl _ _ _)) (.refl _ _ _))
+  exact .sup rfl natTy_hasTypeSmall (.bfalse _) hf
+
+/-- Semantic non-confusion on the concrete W-type `Nat` encoding:
+    no closed term in `HasTypeSmall` proves `natZero ~ natSucc natZero`. -/
+theorem ott_real_term_nat_zero_neq_one :
+    ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq .type0 natTy natZero (natSucc natZero)) := by
+  intro t ht
+  let cB : Bool → U0 := fun b => Bool.casesOn b ⟨PEmpty, .empty⟩ ⟨PUnit, .unit⟩
+  let cNat : U0 := ⟨WType Bool (fun b => (cB b).1), .w0 .bool (fun b => (cB b).2)⟩
+  have hBFamD : Denotes emptySemEnv natBFam ⟨.famT0 ⟨Bool, .bool⟩ (fun _ => .sort0), cB⟩ :=
+    .lam (.famT0 ⟨Bool, .bool⟩ (fun _ => .sort0)) (fun x => cB x.down) (.ty0 .bool) fun ⟨b⟩ =>
+      .boolRecType0 rfl .unit .empty (Denotes.var (i := 0))
+  have hNatD : Denotes emptySemEnv natTy ⟨.sort0, cNat⟩ :=
+    .wType rfl .bool hBFamD
+  have hZeroD : Denotes emptySemEnv natZero ⟨.ty0 cNat, ⟨WType.sup false (fun e => PEmpty.elim e)⟩⟩ := by
+    refine .sup rfl .bool hBFamD .bfalse ?_
+    refine .lam (.ty0T0 ⟨PEmpty, .empty⟩ (fun _ => cNat))
+      (fun e => ⟨PEmpty.elim e.down⟩) (.ty0 .empty) fun ⟨e⟩ => PEmpty.elim e
+  have hOneD : Denotes emptySemEnv (natSucc natZero)
+      ⟨.ty0 cNat, ⟨WType.sup true (fun _ => WType.sup false (fun e => PEmpty.elim e))⟩⟩ := by
+    refine .sup rfl .bool hBFamD .btrue ?_
+    refine .lam (.ty0T0 ⟨PUnit, .unit⟩ (fun _ => cNat))
+      (fun _ => ⟨WType.sup false (fun e => PEmpty.elim e)⟩) (.ty0 .unit) fun _ => denotes_shift1 hZeroD
+  have hObs : DenotesTy emptySemEnv (.obsEq .type0 natTy natZero (natSucc natZero))
+      (.sprop (semObsEq (.ty0 cNat)
+        ⟨WType.sup false (fun e => PEmpty.elim e)⟩
+        ⟨WType.sup true (fun _ => WType.sup false (fun e => PEmpty.elim e))⟩)) :=
+    .sprop (.obsEq (s := .type0) (S := .ty0 cNat) rfl (.ty0 hNatD) hZeroD hOneD)
+  obtain ⟨⟨⟨heq⟩⟩, _⟩ := semHasType_val (hasTypeSmall_sound ht emptySemEnv (semCtx_nil _)) hObs
+  have hSup := ULift.up.inj heq
+  cases hSup
 
 end Aletheia.Proofs.OTTModel
