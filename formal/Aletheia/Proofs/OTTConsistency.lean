@@ -4174,6 +4174,12 @@ inductive HasTypeSmall : Ctx → Term → Term → Prop where
       HasTypeSmall Γ t A →
       ParRedStar Env.empty A A' →
       HasTypeSmall Γ t A'
+  /-- Weakening a closed derivation from the empty context into any local context `Γ`. -/
+  | weakenClosed {Γ : Ctx} {t A : Term} :
+      HasTypeSmall [] t A →
+      t.shift 1 0 = t →
+      A.shift 1 0 = A →
+      HasTypeSmall Γ t A
 
 inductive DefEqSmall : Ctx → Term → Term → Term → Prop where
   | refl (Γ : Ctx) (t A : Term) : DefEqSmall Γ t t A
@@ -4387,6 +4393,14 @@ theorem hasTypeSmall_to_hasType {Γ t A} (h : HasTypeSmall Γ t A) : HasType Env
   | .convSmall _ _ ht hB hEq => .conv (hasTypeSmall_to_hasType ht) (hasTypeSmall_to_hasType hB) (defEqSmall_to_defEq hEq)
   | .convSortEqv _ hEq ht => .conv (hasTypeSmall_to_hasType ht) (.sort _ _) (.sortEq hEq)
   | .convRed ht hr => .convRed (hasTypeSmall_to_hasType ht) hr
+  | .weakenClosed (Γ := Γ) ht hst hsA =>
+    let rec go : ∀ Δ : Ctx, HasType Env.empty [] _ _ → HasType Env.empty Δ _ _
+      | [], h0 => h0
+      | B :: rest, h0 => by
+        have hw := Aletheia.Proofs.hasType_weaken
+          (env := Env.empty) (B := B) Aletheia.Proofs.closedTyEnv_empty (go rest h0)
+        rwa [hst, hsA] at hw
+    go Γ (hasTypeSmall_to_hasType ht)
 
 theorem defEqSmall_to_defEq {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) : DefEq Env.empty Γ t1 t2 A :=
   match h with
@@ -5675,6 +5689,9 @@ theorem hasTypeSmall_sound {Γ t A} (h : HasTypeSmall Γ t A) :
         have hEq := parRedStar_sort_head_self hu1
         subst hEq
         exact Or.inr ⟨l, hu2, hl1, S, hS, hsm⟩
+  | .weakenClosed ht _ _ =>
+    have iht := hasTypeSmall_sound ht
+    fun ρ _ => iht ρ (fun _ _ hlk => by cases hlk)
 
 /-- Soundness of `DefEqSmall` in the Tarski-OTT denotational model on real `Aletheia.Term`. -/
 theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :

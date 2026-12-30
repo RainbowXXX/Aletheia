@@ -17,10 +17,13 @@ Lean 4 kernel axiom footprints via `#print axioms`:
    (`HasTypeSmall` / `DefEqSmall` / `DefEqNeuSmall`), embedding into `Spec`, and real-term consistency
    and disjointness corollaries (`EmptyS`, `Empty`, `true ≠ false`, `Bool ≠ Unit`, `SProp ≠ Bool`, `Π ≠ Σ`, `W`-`Nat`).
 6. `ExecutableConsistency`: direct bridge from the executable `Check.check` / `Check.infer` /
-   `Check.checkType` / `Check.isDefEq` / `Check.isDefEqNeu` on `Env.empty` over the independent,
-   computable, syntactic fragment predicate `isSmallTerm : Term → Bool` (and `isSmallTy : Term → Bool`)
-   directly to `HasTypeSmall` and semantic consistency (`Check.check fuel Env.empty [] t .emptyS ≠ .ok ()`),
-   together with concrete non-vacuousness witnesses.
+   `Check.checkType` / `Check.isDefEq` / `Check.isDefEqNeu` on `Env.empty` AND multi-declaration
+   `Check.checkDecl` / `Check.checkDecls` over the independent, computable, purely syntactic
+   predicates `isSmallTermIn` / `isSmallTyIn` / `isSmallDecl` / `isSmallDecls` directly to
+   `HasTypeSmall`, `WfSmallEnv`, semantic interpretation `SemHasType`, and semantic consistency
+   (`Check.check fuel Env.empty [] t .emptyS ≠ .ok ()`, `executable_checkDecls_no_false_decl`,
+   `executable_checkDecls_no_emptyS_decl`), together with concrete non-vacuousness witnesses
+   including the full `valid_08` (`id_bool → id_true`) multi-declaration pipeline.
 
 Every printed axiom must belong exclusively to Lean 4's standard axioms
 (`propext`, `Quot.sound`, `Classical.choice`). Zero custom axioms, zero `sorry`, zero `partial`.
@@ -216,6 +219,76 @@ example : isSmallTerm .ttS = true ∧
     isSmallTerm (.app (.lam "x" .unitS .emptyS) .ttS) = true :=
   exEmptyS_candidates_in_fragment
 
+-- ==================== 6b. Multi-Declaration `Check.checkDecls` & `valid_08` Pins ====================
+
+example : ∀ {fuel : Nat} {env env' : Env} {d : RawDecl},
+    WfSmallEnv env → isSmallDecl (envNames env) d = true →
+    Check.checkDecl fuel env d = .ok env' →
+    WfSmallEnv env' ∧
+    (∃ name ty body isThm isNc,
+      d = .defDecl name [] ty body isThm isNc ∧
+      env' = (name, .defDecl [] ty body isThm isNc) :: env) :=
+  checkDecl_wfSmallEnv
+
+example : ∀ {fuel : Nat} {ds : List RawDecl} {env : Env},
+    isSmallDecls ds = true → Check.checkDecls fuel ds = .ok env → WfSmallEnv env :=
+  checkDecls_wfSmallEnv
+
+example : ∀ {fuel : Nat} {ds : List RawDecl} {env : Env},
+    isSmallDecls ds = true → Check.checkDecls fuel ds = .ok env →
+    ∀ {name : String} {d : Decl}, env.lookup name = some d →
+    ∃ ty body isThm isNc,
+      d = .defDecl [] ty body isThm isNc ∧
+      isSmallTy (expandEnv env ty) = true ∧
+      isSmallTerm (expandEnv env body) = true ∧
+      HasTypeSmall [] (expandEnv env body) (expandEnv env ty) ∧
+      (∀ ρ, SemHasType ρ (expandEnv env body) (expandEnv env ty)) :=
+  executable_checkDecls_sound
+
+example : ∀ (fuel : Nat) (ds : List RawDecl) (env : Env),
+    isSmallDecls ds = true → Check.checkDecls fuel ds = .ok env →
+    ∀ (name : String) (d : Decl), env.lookup name = some d →
+    ¬ ParRedStar env (Env.declType d) .emptyS :=
+  executable_checkDecls_no_false_decl
+
+example : ∀ (fuel : Nat) (ds : List RawDecl),
+    isSmallDecls ds = true →
+    ds.any (fun d => match d with | .defDecl _ _ .emptyS _ _ _ => true | _ => false) = true →
+    ∀ env, Check.checkDecls fuel ds ≠ .ok env :=
+  executable_checkDecls_no_emptyS_decl
+
+example : ∀ (fuel : Nat) (ds : List RawDecl),
+    isSmallDecls ds = true →
+    ds.any (fun d => match d with | .defDecl _ _ .empty _ _ _ => true | _ => false) = true →
+    ∀ env, Check.checkDecls fuel ds ≠ .ok env :=
+  executable_checkDecls_no_empty_decl
+
+example : ∀ (fuel : Nat) (ds : List RawDecl) (env : Env),
+    isSmallDecls ds = true → Check.checkDecls fuel ds = .ok env →
+    ∀ (name : String) (d : Decl), env.lookup name = some d →
+    ¬ ParRedStar env (Env.declType d) (.obsEq .type0 .bool .btrue .bfalse) :=
+  executable_checkDecls_no_bool_disj_decl
+
+example : isSmallTy valid08IdTrueTy = false :=
+  valid08_idTrue_outside_empty_fragment
+
+example : isSmallDecls valid08Decls = true :=
+  valid08_in_fragment
+
+example : Check.checkDecls 64 valid08Decls = .ok valid08Env :=
+  valid08_checkDecls_ok
+
+example : WfSmallEnv valid08Env :=
+  valid08_wfSmallEnv
+
+example : isSmallDecls valid08FalseCandidateEmptyS = true ∧
+    isSmallDecls valid08FalseCandidateIdBool = true :=
+  valid08_false_candidates_in_fragment
+
+example : ∀ (fuel : Nat) (env : Env),
+    Check.checkDecls fuel valid08FalseCandidateIdBool ≠ .ok env :=
+  valid08_false_candidate_id_bool_rejected
+
 -- ==================== 7. Axiom Footprint Audit ====================
 
 #print axioms Level.leq_iff_eval
@@ -267,5 +340,18 @@ example : isSmallTerm .ttS = true ∧
 #print axioms exCastRefl_in_fragment
 #print axioms exCastRefl_check_ok
 #print axioms exEmptyS_candidates_in_fragment
+#print axioms checkDecl_wfSmallEnv
+#print axioms checkDecls_wfSmallEnv
+#print axioms executable_checkDecls_sound
+#print axioms executable_checkDecls_no_false_decl
+#print axioms executable_checkDecls_no_emptyS_decl
+#print axioms executable_checkDecls_no_empty_decl
+#print axioms executable_checkDecls_no_bool_disj_decl
+#print axioms valid08_idTrue_outside_empty_fragment
+#print axioms valid08_in_fragment
+#print axioms valid08_checkDecls_ok
+#print axioms valid08_wfSmallEnv
+#print axioms valid08_false_candidates_in_fragment
+#print axioms valid08_false_candidate_id_bool_rejected
 
 end Aletheia.Audit
