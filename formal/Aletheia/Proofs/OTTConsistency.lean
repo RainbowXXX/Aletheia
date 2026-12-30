@@ -4157,6 +4157,19 @@ inductive HasTypeSmall : Ctx → Term → Term → Prop where
       HasTypeSmall Γ B (.sort s) →
       DefEqSmall Γ A B (.sort s) →
       HasTypeSmall Γ t B
+  /-- Conversion without separate regularity premise on `A`, when `A` cannot reduce to `Type 1`. -/
+  | convSmall {Γ : Ctx} {s : USort} {t A B : Term} :
+      SmallSort1 s →
+      (∀ l, level0 l = 1 → ¬ ParRedStar Env.empty A (.sort (.type l))) →
+      HasTypeSmall Γ t A →
+      HasTypeSmall Γ B (.sort s) →
+      DefEqSmall Γ A B (.sort s) →
+      HasTypeSmall Γ t B
+  /-- Conversion between algebraically equivalent sorts within `SmallSort1`. -/
+  | convSortEqv {Γ : Ctx} {t : Term} {s1 s2 : USort} :
+      SmallSort1 s1 → s1.eqv s2 = true →
+      HasTypeSmall Γ t (.sort s1) →
+      HasTypeSmall Γ t (.sort s2)
   | convRed {Γ : Ctx} {t A A' : Term} :
       HasTypeSmall Γ t A →
       ParRedStar Env.empty A A' →
@@ -4371,6 +4384,8 @@ theorem hasTypeSmall_to_hasType {Γ t A} (h : HasTypeSmall Γ t A) : HasType Env
   | .castRefl _ hA he hv =>
     .castRefl (hasTypeSmall_to_hasType hA) (hasTypeSmall_to_hasType he) (hasTypeSmall_to_hasType hv)
   | .conv _ ht _ hB hEq => .conv (hasTypeSmall_to_hasType ht) (hasTypeSmall_to_hasType hB) (defEqSmall_to_defEq hEq)
+  | .convSmall _ _ ht hB hEq => .conv (hasTypeSmall_to_hasType ht) (hasTypeSmall_to_hasType hB) (defEqSmall_to_defEq hEq)
+  | .convSortEqv _ hEq ht => .conv (hasTypeSmall_to_hasType ht) (.sort _ _) (.sortEq hEq)
   | .convRed ht hr => .convRed (hasTypeSmall_to_hasType ht) hr
 
 theorem defEqSmall_to_defEq {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) : DefEq Env.empty Γ t1 t2 A :=
@@ -4466,10 +4481,10 @@ def SemHasType (ρ : SemEnv) (t A : Term) : Prop :=
 
 /-- Semantic interpretation of `DefEqSmall Γ t1 t2 A`:
     - at any semantic type `S` denoted by `A`, any denotations of `t1, t2` at `S` are equal;
-    - at `Type 1`, any `SemTy` denotations of `t1, t2` are equal. -/
+    - at any sort `Sort s`, any `SemTy` denotations of `t1, t2` are equal. -/
 def SemDefEq (ρ : SemEnv) (t1 t2 A : Term) : Prop :=
   (∀ S v1 v2, DenotesTy ρ A S → Denotes ρ t1 ⟨S, v1⟩ → Denotes ρ t2 ⟨S, v2⟩ → v1 = v2) ∧
-  (∀ l S1 S2, ParRedStar Env.empty A (.sort (.type l)) → level0 l = 1 →
+  (∀ s S1 S2, ParRedStar Env.empty A (.sort s) →
     DenotesTy ρ t1 S1 → DenotesTy ρ t2 S2 → S1 = S2)
 
 /-- Semantic interpretation of `DefEqNeuSmall Γ n1 n2 T`:
@@ -5020,7 +5035,7 @@ private theorem semDefEq_types_eq {ρ s A1 A2 S1 S2}
         | _ => simp [SortMatches] at hsm2; omega
       | sprop _ => simp [SortMatches] at hsm1
       | _ => simp [SortMatches] at hsm1; omega
-    · exact hEq.2 l S1 S2 (.refl _) hl1 h1 h2
+    · exact hEq.2 (.type l) S1 S2 (.refl _) h1 h2
 
 private def canonTyHeadTag : Term → Nat
   | .sort _ => 0
@@ -5063,36 +5078,36 @@ private theorem eq_rec_congr_symm {S1 : SemTy} {S2 : SemEl S1 → SemTy} {x y : 
     (heq : u = (congrArg S2 h.symm) ▸ v) : h ▸ u = v := by
   subst h; exact heq
 
-private theorem parRedStar_pi_not_sort {nm ds cs A B l}
-    (h : ParRedStar Env.empty (.pi nm ds cs A B) (.sort (.type l))) : False := by
+private theorem parRedStar_pi_not_sort {nm ds cs A B s}
+    (h : ParRedStar Env.empty (.pi nm ds cs A B) (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_sigma_not_sort {nm fs ss A B l}
-    (h : ParRedStar Env.empty (.sigma nm fs ss A B) (.sort (.type l))) : False := by
+private theorem parRedStar_sigma_not_sort {nm fs ss A B s}
+    (h : ParRedStar Env.empty (.sigma nm fs ss A B) (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_ulift_not_sort {u v A l}
-    (h : ParRedStar Env.empty (.ulift u v A) (.sort (.type l))) : False := by
+private theorem parRedStar_ulift_not_sort {u v A s}
+    (h : ParRedStar Env.empty (.ulift u v A) (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_unit_not_sort {l}
-    (h : ParRedStar Env.empty .unit (.sort (.type l))) : False := by
+private theorem parRedStar_unit_not_sort {s}
+    (h : ParRedStar Env.empty .unit (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_empty_not_sort {l}
-    (h : ParRedStar Env.empty .empty (.sort (.type l))) : False := by
+private theorem parRedStar_empty_not_sort {s}
+    (h : ParRedStar Env.empty .empty (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_bool_not_sort {l}
-    (h : ParRedStar Env.empty .bool (.sort (.type l))) : False := by
+private theorem parRedStar_bool_not_sort {s}
+    (h : ParRedStar Env.empty .bool (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_wType_not_sort {u A B l}
-    (h : ParRedStar Env.empty (.wType u A B) (.sort (.type l))) : False := by
+private theorem parRedStar_wType_not_sort {u A B s}
+    (h : ParRedStar Env.empty (.wType u A B) (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
-private theorem parRedStar_quot_not_sort {u A R E l}
-    (h : ParRedStar Env.empty (.quot u A R E) (.sort (.type l))) : False := by
+private theorem parRedStar_quot_not_sort {u A R E s}
+    (h : ParRedStar Env.empty (.quot u A R E) (.sort s)) : False := by
   have := parRedStar_canonTyHeadTag h (by simp [canonTyHeadTag]); simp [canonTyHeadTag] at this
 
 private theorem closedEnv_empty : Aletheia.Proofs.ClosedEnv Env.empty :=
@@ -5209,8 +5224,7 @@ private theorem semDefEq_sort_any_denotesTy {ρ s A1 A2 S1 S2}
     | ty0 c1 => exact semDefEq_types_eq (Or.inr ⟨l, rfl, by simp [SortMatches] at hsm1; omega⟩) hEq h1 h2 hsm1 hsm2
     | sprop _ => simp [SortMatches] at hsm1
     | sort0 | ulift01 _ | famST0 _ _ | famT0 _ _ | famSort0 _ | famULift01 _ _ =>
-      have hl1 : level0 l = 1 := hsm1
-      exact hEq.2 l _ _ (.refl _) hl1 h1 h2
+      exact hEq.2 (.type l) _ _ (.refl _) h1 h2
 
 private theorem semDefEq_piEq_denotesTy {ρ n1 n2 ds1 cs1 ds2 cs2 A1 B1 A2 B2 S1 S2}
     (hd : ds1.eqv ds2 = true) (hc : cs1.eqv cs2 = true)
@@ -5637,6 +5651,21 @@ theorem hasTypeSmall_sound {Γ t A} (h : HasTypeSmall Γ t A) :
       have hSEq := semDefEq_types_eq hs (ihEq ρ hΓ) hAT hBT hsmA hsmB
       subst hSEq
       exact Or.inl ⟨SA, hBT, v, hv⟩
+  | .convSmall (s := s) hs hnot1 ht hB hEq =>
+    have iht := hasTypeSmall_sound ht
+    have ihB := hasTypeSmall_sound hB; have ihEq := defEqSmall_sound hEq
+    fun ρ hΓ => by
+      obtain ⟨SB, hBT, _⟩ := semHasType_sort_to_denotesTy hs (ihB ρ hΓ)
+      rcases iht ρ hΓ with ⟨SA, hAT, v, hv⟩ | ⟨l, hr, hl1, _, _, _⟩
+      · have hSEq := (ihEq ρ hΓ).2 s SA SB (.refl _) hAT hBT
+        subst hSEq
+        exact Or.inl ⟨SA, hBT, v, hv⟩
+      · exact False.elim (hnot1 l hl1 hr)
+  | .convSortEqv hs1 hEq ht =>
+    have iht := hasTypeSmall_sound ht
+    fun ρ hΓ => by
+      obtain ⟨S, hS, hsm⟩ := semHasType_sort_to_denotesTy hs1 (iht ρ hΓ)
+      exact denotesTy_to_semHasType_sort hS (sortMatches_eqv hEq hsm)
   | .convRed ht hr =>
     have iht := hasTypeSmall_sound ht
     fun ρ hΓ => by
@@ -5652,34 +5681,38 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
     ∀ ρ, SemCtx ρ Γ → SemDefEq ρ t1 t2 A :=
   match h with
   | .refl _ _ _ => fun _ _ =>
-    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
   | .redL hr he =>
     have ih := defEqSmall_sound he
     fun ρ hΓ =>
       ⟨fun _ _ _ hA h1 h2 => (ih ρ hΓ).1 _ _ _ hA (parRedStar_denotes hr h1) h2,
-       fun _ _ _ hAr hl h1 h2 => (ih ρ hΓ).2 _ _ _ hAr hl (parRedStar_denotesTy hr h1) h2⟩
+       fun _ _ _ hAr h1 h2 => (ih ρ hΓ).2 _ _ _ hAr (parRedStar_denotesTy hr h1) h2⟩
   | .redR hr he =>
     have ih := defEqSmall_sound he
     fun ρ hΓ =>
       ⟨fun _ _ _ hA h1 h2 => (ih ρ hΓ).1 _ _ _ hA h1 (parRedStar_denotes hr h2),
-       fun _ _ _ hAr hl h1 h2 => (ih ρ hΓ).2 _ _ _ hAr hl h1 (parRedStar_denotesTy hr h2)⟩
+       fun _ _ _ hAr h1 h2 => (ih ρ hΓ).2 _ _ _ hAr h1 (parRedStar_denotesTy hr h2)⟩
   | .redTy hr he =>
     have ih := defEqSmall_sound he
     fun ρ hΓ =>
       ⟨fun _ _ _ hA h1 h2 => (ih ρ hΓ).1 _ _ _ (parRedStar_denotesTy hr hA) h1 h2,
-       fun l _ _ hAr hl h1 h2 => by
+       fun s _ _ hAr h1 h2 => by
          obtain ⟨u, hu1, hu2⟩ := Aletheia.Proofs.parRedStar_confluence closedEnv_empty hAr hr
          have hEq := parRedStar_sort_head_self hu1
          subst hEq
-         exact (ih ρ hΓ).2 l _ _ hu2 hl h1 h2⟩
+         exact (ih ρ hΓ).2 s _ _ hu2 h1 h2⟩
   | .spropIrrel hA =>
     have ihA := hasTypeSmall_sound hA
     fun ρ hΓ => by
       obtain ⟨P, hAD⟩ := semHasType_sprop_prop (ihA ρ hΓ)
-      refine ⟨fun S v1 v2 hAT _ _ => ?_, fun l _ _ hAr hl _ _ => ?_⟩
+      refine ⟨fun S v1 v2 hAT _ _ => ?_, fun s _ _ hAr _ _ => ?_⟩
       · have hS := denotesTy_unique hAT (.sprop hAD); subst hS
         cases v1 with | up p1 => cases v2 with | up p2 => cases p1; cases p2; rfl
-      · exact False.elim (denotesTy_sort_type_level1_absurd hl (parRedStar_denotesTy hAr (.sprop hAD)))
+      · have hS := parRedStar_denotesTy hAr (.sprop hAD)
+        cases s with
+        | sprop => exact False.elim (by cases hS with | sprop h0 => cases h0)
+        | type l =>
+          exact False.elim (by cases hS with | sprop h0 => exact denotes_sort_type_absurd (fun _ e => by cases e) h0)
   | .etaPi hb =>
     have ihb := defEqSmall_sound hb
     fun ρ hΓ =>
@@ -5688,7 +5721,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         apply pf.eta_ext; intro x
         exact (ihb (extEnv ρ Sdom x) (semCtx_ext hΓ hA x)).1 (Scod x) _ _ (hB x)
           (.app pf (denotes_shift1 h1) .var) (.app pf (denotes_shift1 h2) .var),
-       fun _ _ _ hr _ _ _ => False.elim (parRedStar_pi_not_sort hr)⟩
+       fun _ _ _ hr _ _ => False.elim (parRedStar_pi_not_sort hr)⟩
   | .etaSigma (B := B) (p := p) (q := q) h1eq h2eq =>
     have ih1 := defEqSmall_sound h1eq; have ih2 := defEqSmall_sound h2eq
     fun ρ hΓ =>
@@ -5703,7 +5736,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         have hsnd : sf.mkSnd v1 = (congrArg S2 hfst.symm) ▸ sf.mkSnd v2 :=
           (ih2 ρ hΓ).1 _ _ _ hBT (.snd sf h1) h2'
         exact sf.eta_ext hfst (eq_rec_congr_symm hfst hsnd),
-       fun _ _ _ hr _ _ _ => False.elim (parRedStar_sigma_not_sort hr)⟩
+       fun _ _ _ hr _ _ => False.elim (parRedStar_sigma_not_sort hr)⟩
   | .etaULift hd =>
     have ih := defEqSmall_sound hd
     fun ρ hΓ =>
@@ -5722,21 +5755,21 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
           cases v1 with | up x1 => cases v2 with | up x2 =>
           have hEq := ULift.up.inj ((ih ρ hΓ).1 (.ty0 cA) ⟨x1⟩ ⟨x2⟩ (.ty0 hAD) (.uliftDown01 hu hv hAD h1) (.uliftDown01 hu hv hAD h2))
           subst hEq; rfl,
-       fun _ _ _ hr _ _ _ => False.elim (parRedStar_ulift_not_sort hr)⟩
+       fun _ _ _ hr _ _ => False.elim (parRedStar_ulift_not_sort hr)⟩
   | .etaUnit _ _ => fun _ _ =>
     ⟨fun S v1 v2 hAT _ _ => by
       have hS := denotesTy_unique hAT (.ty0 .unit); subst hS
       cases v1 with | up x => cases v2 with | up y => cases x; cases y; rfl,
-     fun _ _ _ hr _ _ _ => False.elim (parRedStar_unit_not_sort hr)⟩
+     fun _ _ _ hr _ _ => False.elim (parRedStar_unit_not_sort hr)⟩
   | .etaEmpty _ _ => fun _ _ =>
     ⟨fun S v1 _ hAT _ _ => by
       have hS := denotesTy_unique hAT (.ty0 .empty); subst hS
       cases v1 with | up x => exact PEmpty.elim x,
-     fun _ _ _ hr _ _ _ => False.elim (parRedStar_empty_not_sort hr)⟩
+     fun _ _ _ hr _ _ => False.elim (parRedStar_empty_not_sort hr)⟩
   | .btrueEq _ => fun _ _ =>
-    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ hr _ _ _ => False.elim (parRedStar_bool_not_sort hr)⟩
+    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ hr _ _ => False.elim (parRedStar_bool_not_sort hr)⟩
   | .bfalseEq _ => fun _ _ =>
-    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ hr _ _ _ => False.elim (parRedStar_bool_not_sort hr)⟩
+    ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ hr _ _ => False.elim (parRedStar_bool_not_sort hr)⟩
   | .supEq ha hf =>
     have iha0 := defEqSmall_sound ha; have ihf0 := defEqSmall_sound hf
     fun ρ hΓ =>
@@ -5769,7 +5802,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         have hvf : vf1 = vf2 := ULift.up.inj (ihf.1 (.ty0 ⟨(cB va1).1 → WType cA.1 (fun a => (cB a).1),
           .piT0T0 (cB va1).2 (fun _ => .w0 cA.2 (fun a => (cB a).2))⟩) ⟨vf1⟩ ⟨vf2⟩ hfT hf1 hf2)
         subst hvf; rfl,
-     fun _ _ _ hr _ _ _ => False.elim (parRedStar_wType_not_sort hr)⟩
+     fun _ _ _ hr _ _ => False.elim (parRedStar_wType_not_sort hr)⟩
   | .quotMkEq ha =>
     have iha0 := defEqSmall_sound ha
     fun ρ hΓ =>
@@ -5794,7 +5827,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         have hv2 : v2 = ⟨Quot.mk vR va2⟩ := @sigma_snd_eq SemTy SemEl _ _ _ heq2; subst hv2
         have hva : va1 = va2 := ULift.up.inj (iha.1 (.ty0 cA) ⟨va1⟩ ⟨va2⟩ (.ty0 hAD) ha1 ha2)
         subst hva; rfl,
-     fun _ _ _ hr _ _ _ => False.elim (parRedStar_quot_not_sort hr)⟩
+     fun _ _ _ hr _ _ => False.elim (parRedStar_quot_not_sort hr)⟩
   | .sortEq hEq => fun _ _ =>
     ⟨fun S v1 v2 _ h1 h2 => by
       rcases semTy_sprop_dec S with ⟨P, hP⟩ | hns
@@ -5804,7 +5837,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         | sortSProp =>
           have h2s : _ = USort.sprop := (usort_eqv_sprop_iff hEq).mp rfl
           subst h2s; exact denotes_unique .sortSProp h2,
-     fun _ _ _ _ _ h1 h2 => by
+     fun _ _ _ _ h1 h2 => by
        cases h1 with
        | sprop h0 => cases h0
        | ty0 h0 =>
@@ -5832,7 +5865,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         obtain ⟨cA2, _, _, hA2, heq2⟩ := inv_ulift hns h2
         have hv2 : v2 = ⟨ULift cA2.1, .ulift00 cA2.2⟩ := @sigma_snd_eq SemTy SemEl .sort0 _ _ heq2; subst hv2
         have hcA := semDefEq_at_ty0_eq hu1 ihA hA1 hA2; subst hcA; rfl,
-     fun _ _ _ _ _ h1 h2 => by
+     fun _ _ _ _ h1 h2 => by
        cases h1 with
        | sprop h0 => obtain ⟨_, _, _, _, heq⟩ := inv_ulift (fun _ e => by cases e) h0; cases heq
        | ty0 h0 =>
@@ -5871,7 +5904,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
         | piTy0T0 hld1 hlc1 hA1 hB1 =>
           have hT := semDefEq_piEq_denotesTy hd hc ihA ihB (.ty0 (.piTy0T0 (nm := n1) hld1 hlc1 hA1 hB1)) (.ty0 h2)
           exact SemTy.ty0.inj hT,
-     fun _ _ _ _ _ h1 h2 => semDefEq_piEq_denotesTy hd hc ihA ihB h1 h2⟩
+     fun _ _ _ _ h1 h2 => semDefEq_piEq_denotesTy hd hc ihA ihB h1 h2⟩
   | .sigmaEq hf hs hA hB =>
     have ihA0 := defEqSmall_sound hA; have ihB0 := defEqSmall_sound hB
     fun ρ hΓ =>
@@ -5919,7 +5952,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
               semDefEq_at_ty0_eq hls1 (ihB _ (.ty0 hA1) ⟨a⟩) (hB1 a) (hB2 a)
             subst hcB; rfl
     ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
-     fun _ _ _ _ _ h1 h2 => by
+     fun _ _ _ _ h1 h2 => by
        cases h1 with
        | sprop h1' =>
          cases h2 with
@@ -5929,11 +5962,11 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
          cases h2 with
          | sprop h2' => cases h2'; cases h1' <;> simp [USort.eqv] at hf hs
          | ty0 h2' => have hc := hVal _ _ _ h1' h2'; rw [hc]⟩
-  | .unitSEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
-  | .emptySEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
-  | .unitEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
-  | .emptyEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
-  | .boolEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+  | .unitSEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+  | .emptySEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+  | .unitEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+  | .emptyEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
+  | .boolEq _ _ => fun _ _ => ⟨fun _ _ _ _ h1 h2 => denotes_unique h1 h2, fun _ _ _ _ h1 h2 => denotesTy_unique h1 h2⟩
   | .wTypeEq (u1 := u1) (A1 := A1) _ hA hB =>
     have ihA0 := defEqSmall_sound hA; have ihB0 := defEqSmall_sound hB
     fun ρ hΓ =>
@@ -5956,7 +5989,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
           have hcB : cB1 = cB2 := ihB.1 (.famT0 cA1 (fun _ => .sort0)) cB1 cB2 hBT hB1 hB2
           subst hcB; rfl
       ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
-       fun _ _ _ _ _ h1 h2 => by
+       fun _ _ _ _ h1 h2 => by
          cases h1 with
          | sprop h1' => obtain ⟨_, _, _, _, _, heq⟩ := inv_wType (fun _ e => by cases e) h1'; cases heq
          | ty0 h1' =>
@@ -5986,7 +6019,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
             .piT0T0 cA1.2 (fun _ => .piT0T0 cA1.2 (fun _ => .sortSProp))⟩) ⟨vR1⟩ ⟨vR2⟩ hRT hR1 hR2)
           subst hvR; rfl
       ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
-       fun _ _ _ _ _ h1 h2 => by
+       fun _ _ _ _ h1 h2 => by
          cases h1 with
          | sprop h1' => obtain ⟨_, _, _, _, _, _, _, heq⟩ := inv_quot (fun _ e => by cases e) h1'; cases heq
          | ty0 h1' =>
@@ -6013,7 +6046,7 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
           have hvr := ihr.1 S1 vr1 vr2 hA1 hr1 hr2
           subst hvl; subst hvr; rfl
       ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
-       fun _ _ _ _ _ h1 h2 => by
+       fun _ _ _ _ h1 h2 => by
          cases h1 with
          | sprop h1' =>
            cases h2 with
@@ -6039,16 +6072,20 @@ theorem defEqSmall_sound {Γ t1 t2 A} (h : DefEqSmall Γ t1 t2 A) :
           have hcF := semDefEq_at_ty0_eq hl0 ihf hf1 hf2; subst hcF
           rfl
       ⟨fun S v1 v2 _ h1 h2 => hVal S v1 v2 h1 h2,
-       fun l S1 S2 hr hl1' _ _ => by
-         have hEq := parRedStar_sort_eq_self hr
-         cases hEq; omega⟩
+       fun _ _ _ _ h1 h2 => by
+         cases h1 with
+         | sprop h1' => obtain ⟨_, _, _, _, _, _, heq⟩ := inv_boolRecType0 (fun _ e => by cases e) hl1 h1'; cases heq
+         | ty0 h1' =>
+           cases h2 with
+           | sprop h2' => obtain ⟨_, _, _, _, _, _, heq⟩ := inv_boolRecType0 (fun _ e => by cases e) hl2 h2'; cases heq
+           | ty0 h2' => rw [hVal _ _ _ h1' h2']⟩
   | .neu hn =>
     have ih0 := defEqNeuSmall_sound hn
     fun ρ hΓ =>
       let ih := ih0 ρ hΓ
       let hnot := defEqNeuSmall_nonSpecial hn
       ⟨fun _ _ _ _ h1 h2 => ih.2.2 _ _ _ h1 h2,
-       fun _ _ _ _ _ h1 h2 => denotesTy_nonSpecial_eq hnot.1 hnot.2 ih h1 h2⟩
+       fun _ _ _ _ h1 h2 => denotesTy_nonSpecial_eq hnot.1 hnot.2 ih h1 h2⟩
 
 /-- Soundness of `DefEqNeuSmall` in the Tarski-OTT denotational model on real `Aletheia.Term`. -/
 theorem defEqNeuSmall_sound {Γ n1 n2 T} (h : DefEqNeuSmall Γ n1 n2 T) :

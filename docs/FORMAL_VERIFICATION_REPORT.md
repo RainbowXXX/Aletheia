@@ -43,8 +43,8 @@ Build & audit command:
 ```bash
 cd formal && lake build Aletheia Aletheia.Proofs.Audit aletheia-check
 ```
-- **Build result**: `Build completed successfully (41 jobs)`, **0 errors**, **0 warnings**.
-- **Static audit** (`grep -rnE '\b(sorry|admit|partial|opaque)\b|^\s*axiom\b' Aletheia/ Main.lean`): **0 matches in code** (only doc comments stating zero usage).
+- **Build result**: `Build completed successfully (44 jobs)`, **0 errors**, **0 warnings**.
+- **Static audit** (`grep -rnE '\b(sorry|admit|partial|opaque|native_decide)\b|^\s*axiom\b' Aletheia/ Main.lean`): **0 matches in code** (only doc comments stating zero usage).
 
 | Module | Lines | Role / Key Proven Theorems |
 |---|---:|---|
@@ -58,15 +58,16 @@ cd formal && lake build Aletheia Aletheia.Proofs.Audit aletheia-check
 | `Proofs/Confluence.lean` | 1,946 | Complete De Bruijn algebra + Takahashi `parRedStar_confluence` |
 | `Proofs/CheckerSoundness.lean` | 1,418 | Unconditional zero-assumption `whnf_sound`, `isDefEq_sound`, `isDefEqNeu_sound`, `checkType_sound`, `check_sound`, `infer_sound`, `checkDecl_sound`, `checkDecls_sound`, `whnf_fuel_mono`, `whnf_deterministic`, `checkDecl_no_redef`, `checkDecl_theorem_must_be_sprop`, `whnf_obsEq_sort_poly_neutral` |
 | `Proofs/MetaTheory.lean` | 1,022 | `hasType_ren`, `defEq_ren`, `defEqNeu_ren`, `hasType_weaken`, `defEq_weaken`, `parRed_substLevels`, `parRedStar_substLevels`, `parRedStar_sort_inj`, `obsEq_bool_disj_not_unitS`, `obsEq_ty_disj_not_unitS` |
-| `Proofs/OTTConsistency.lean` | 6,735 | Tarski-OTT denotational model directly on real `Aletheia.Term`: `parRed_denotes`, `parRedStar_denotes`, `boolRecType0` large elimination into `Type 0`, `hasTypeSmall_sound`, `hasTypeSmall_to_hasType`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and concrete W-type `Nat` coverage (`natTy_check_ok`, `natTy_hasTypeSmall`, `natZero_hasTypeSmall`, `ott_real_term_nat_zero_neq_one`) |
-| `Proofs/Audit.lean` | 192 | Explicit non-vacuous type-signature pins + `#print axioms` for all 35 flagship theorems |
+| `Proofs/OTTConsistency.lean` | 6,765 | Tarski-OTT denotational model directly on real `Aletheia.Term`: `parRed_denotes`, `parRedStar_denotes`, `boolRecType0` large elimination into `Type 0`, `convSmall`/`convSortEqv`, `hasTypeSmall_sound`, `hasTypeSmall_to_hasType`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and concrete W-type `Nat` coverage (`natTy_check_ok`, `natTy_hasTypeSmall`, `natZero_hasTypeSmall`, `ott_real_term_nat_zero_neq_one`) |
+| `Proofs/ExecutableConsistency.lean` | 2,614 | Direct bridge from executable `Check.check` / `Check.infer` / `Check.checkType` / `Check.isDefEq` / `Check.isDefEqNeu` on `Env.empty` over independent computable syntactic predicate `isSmallTerm : Term → Bool` / `isSmallTy : Term → Bool` to `HasTypeSmall` and semantic consistency: `executable_check_small_sound`, `executable_ott_consistency`, `executable_ott_empty_uninhabited`, `executable_ott_bool_disj`, `executable_ott_ty_disj`, `executable_ott_sprop_bool_disj`, `executable_ott_pi_sigma_disj`, plus concrete non-vacuousness witnesses (`exPolyId_*`, `exBoolNeqUnit_*`, `exCastRefl_*`, `exEmptyS_candidates_in_fragment`) |
+| `Proofs/Audit.lean` | 271 | Explicit non-vacuous type-signature pins + `#print axioms` for all 49 flagship theorems |
 
 ### Axiom Audit (`Aletheia/Proofs/Audit.lean`)
-All **35** pinned flagship theorems depend **solely** on Lean 4's standard axioms:
+All **49** pinned flagship theorems depend **solely** on Lean 4's standard axioms:
 ```text
 [propext, Classical.choice, Quot.sound]
 ```
-Zero custom axioms, zero `sorryAx`, zero `partial`, zero `opaque`.
+(with pure `rfl` syntactic witnesses depending only on `[propext]`). Zero custom axioms, zero `sorryAx`, zero `Lean.ofReduceBool`, zero `partial`, zero `opaque`.
 
 ---
 
@@ -114,8 +115,11 @@ Executed via `cargo test`:
 
 1. **Fuel-Bounded Partial Correctness**:
    - Both the Lean executable checker (`Check.lean`) and the Rust kernel (`src/check.rs`) are total via explicit `fuel`. Exhausting fuel returns `KernelError::FuelExhausted` and **never** produces a false accept (proved unconditionally in `CheckerSoundness.lean`). Strong normalization / completeness for arbitrary fuel bounds is not claimed.
-2. **Universe-Bounded Semantic Consistency (Gödel Boundary)**:
-   - `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and `ott_real_term_nat_zero_neq_one` are formally proved directly on real `Aletheia.Term` for the closed `{SProp, Type 0}` + `Type 0 : Type 1` fragment (`HasTypeSmall`, including `boolRecType0` large elimination of `Bool` into `Type 0` so the concrete W-type `Nat` encoding `natTy` / `natZero` is directly covered, embedded into `Spec.HasType` via `hasTypeSmall_to_hasType`). Consistent with Gödel's Second Incompleteness Theorem, full unbounded polymorphic universe hierarchy consistency cannot be proved inside Lean 4 without stronger large-cardinal axioms.
+2. **Universe-Bounded Semantic Consistency & Executable Bridge (Gödel Boundary)**:
+   - In `OTTConsistency.lean`, `ott_real_term_consistency`, `ott_real_term_empty_uninhabited`, `ott_real_term_bool_disj`, `ott_real_term_ty_disj`, `ott_real_term_sprop_bool_disj`, `ott_real_term_pi_sigma_disj`, and `ott_real_term_nat_zero_neq_one` are formally proved directly on real `Aletheia.Term` for the closed `{SProp, Type 0}` + `Type 0 : Type 1` fragment (`HasTypeSmall`, including `boolRecType0` large elimination of `Bool` into `Type 0` so the concrete W-type `Nat` encoding `natTy` / `natZero` is directly covered, embedded into `Spec.HasType` via `hasTypeSmall_to_hasType`).
+   - In `ExecutableConsistency.lean`, `executable_check_small_sound` and `executable_ott_consistency` (`∀ fuel t, isSmallTerm t = true → Check.check fuel Env.empty [] t .emptyS ≠ .ok ()`, plus `Empty`, `true ≠ false`, `Bool ≠ Unit`, `SProp ≠ Bool`, `Π ≠ Σ`) bridge the **executable** `Check.check` directly to semantic consistency on `Env.empty` over the independent, computable, purely syntactic predicate `isSmallTerm : Term → Bool` (and `isSmallTy : Term → Bool`).
+   - **Explicit inclusions of `isSmallTerm`**: `var`, `SProp`, `ULift 0 0`, small `Π`/`Σ`/`W`/`Quot`, `lam` with `Type 0` or small domain, `app`/`pair`/`fst`/`snd`, `UnitS`/`ttS`/`EmptyS`/`exfalso`, `Unit`/`tt`/`unitRec`, `Empty`/`emptyRec`, `Bool`/`btrue`/`bfalse`/`boolRec` (small motive), `sup`/`wRec`, `quotMk`/`quotRec`, and full structural OTT (`ObsEq`/`refl`/`substS`/`cast`/`castRefl` at small types and at `Type 0 : Type 1`).
+   - **Explicit exclusions of `isSmallTerm`**: `.const` (non-empty global environments `Env`), `Type 0` as a standalone non-domain term, `Type ≥ 1`, `ULift` with `level0 u > 0` or `level0 v > 0`, large `Σ` into `Type 1`, and large `boolRec` motive `Type 1` (`boolRecType0` is proved sound in `HasTypeSmall` in `OTTConsistency.lean` for W-type `Nat`, while `isSmallTerm` restricts `boolRec` motives to `isSmallSort0`). Consistent with Gödel's Second Incompleteness Theorem, full unbounded polymorphic universe hierarchy consistency cannot be proved inside Lean 4 without stronger large-cardinal axioms.
 3. **Lean-to-Rust Correspondence**:
    - Equivalence between `formal/Aletheia/` and `src/` is established by line-by-line 1-to-1 structural isomorphism (same 37 constructors, same macros, same fuel decrements, same error variants) backed by cross-kernel differential & adversarial testing, rather than a mechanically verified Lean-to-Rust compiler.
 4. **Surface Language Deferred**:

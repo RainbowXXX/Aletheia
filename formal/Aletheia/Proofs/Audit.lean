@@ -3,7 +3,7 @@ import Aletheia
 /-!
 # Formal Audit & Axiom Footprint Pinning (`Audit.lean`)
 
-Explicitly pins the exact theorem signatures across all 5 proof modules and prints their
+Explicitly pins the exact theorem signatures across all 6 proof modules and prints their
 Lean 4 kernel axiom footprints via `#print axioms`:
 1. `LevelSoundness`: soundness & completeness of level algebra (`leq`, `eqv`, three-valued `decideEq`).
 2. `Confluence`: De Bruijn renaming/substitution algebra and Church–Rosser confluence of `ParRedStar`.
@@ -15,7 +15,12 @@ Lean 4 kernel axiom footprints via `#print axioms`:
 5. `OTTConsistency`: direct Tarski-OTT denotational semantics on real `Aletheia.Term`, `ParRed` / `ParRedStar`
    denotation preservation, mutual soundness of the `{SProp, Type 0}` + `Type 0 : Type 1` fragment
    (`HasTypeSmall` / `DefEqSmall` / `DefEqNeuSmall`), embedding into `Spec`, and real-term consistency
-   and disjointness corollaries (`EmptyS`, `Empty`, `true ≠ false`, `Bool ≠ Unit`, `SProp ≠ Bool`, `Π ≠ Σ`).
+   and disjointness corollaries (`EmptyS`, `Empty`, `true ≠ false`, `Bool ≠ Unit`, `SProp ≠ Bool`, `Π ≠ Σ`, `W`-`Nat`).
+6. `ExecutableConsistency`: direct bridge from the executable `Check.check` / `Check.infer` /
+   `Check.checkType` / `Check.isDefEq` / `Check.isDefEqNeu` on `Env.empty` over the independent,
+   computable, syntactic fragment predicate `isSmallTerm : Term → Bool` (and `isSmallTy : Term → Bool`)
+   directly to `HasTypeSmall` and semantic consistency (`Check.check fuel Env.empty [] t .emptyS ≠ .ok ()`),
+   together with concrete non-vacuousness witnesses.
 
 Every printed axiom must belong exclusively to Lean 4's standard axioms
 (`propext`, `Quot.sound`, `Classical.choice`). Zero custom axioms, zero `sorry`, zero `partial`.
@@ -26,6 +31,7 @@ namespace Aletheia.Audit
 open Aletheia
 open Aletheia.Proofs
 open Aletheia.Proofs.OTTModel
+open Aletheia.Proofs.ExecutableConsistency
 
 -- ==================== 1. LevelSoundness Signature Pins ====================
 
@@ -151,7 +157,66 @@ example : HasTypeSmall [] natZero natTy :=
 example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq .type0 natTy natZero (natSucc natZero)) :=
   ott_real_term_nat_zero_neq_one
 
--- ==================== 6. Axiom Footprint Audit ====================
+-- ==================== 6. ExecutableConsistency (Check.check → Semantic Consistency) Pins ====================
+
+example : ∀ {fuel : Nat} {t A : Term},
+    isSmallTerm t = true → isSmallTy A = true →
+    Check.check fuel Env.empty [] t A = .ok () → HasTypeSmall [] t A :=
+  executable_check_small_sound
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true → Check.check fuel Env.empty [] t .emptyS ≠ .ok () :=
+  executable_ott_consistency
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true → Check.check fuel Env.empty [] t .empty ≠ .ok () :=
+  executable_ott_empty_uninhabited
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true → Check.check fuel Env.empty [] t (.obsEq .type0 .bool .btrue .bfalse) ≠ .ok () :=
+  executable_ott_bool_disj
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true →
+    Check.check fuel Env.empty [] t (.obsEq (.type (.succ .zero)) (.sort .type0) .bool .unit) ≠ .ok () :=
+  executable_ott_ty_disj
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true →
+    Check.check fuel Env.empty [] t (.obsEq (.type (.succ .zero)) (.sort .type0) (.sort .sprop) .bool) ≠ .ok () :=
+  executable_ott_sprop_bool_disj
+
+example : ∀ (fuel : Nat) (t : Term),
+    isSmallTerm t = true →
+    Check.check fuel Env.empty [] t
+      (.obsEq (.type (.succ .zero)) (.sort .type0)
+        (.pi "_" .type0 .type0 .bool .bool) (.sigma "_" .type0 .type0 .bool .bool)) ≠ .ok () :=
+  executable_ott_pi_sigma_disj
+
+example : isSmallTerm exPolyId = true ∧ isSmallTy exPolyIdTy = true :=
+  exPolyId_in_fragment
+
+example : Check.check 64 Env.empty [] exPolyId exPolyIdTy = .ok () :=
+  exPolyId_check_ok
+
+example : isSmallTerm exBoolNeqUnitProof = true ∧ isSmallTy exBoolNeqUnitTy = true :=
+  exBoolNeqUnit_in_fragment
+
+example : Check.check 64 Env.empty [] exBoolNeqUnitProof exBoolNeqUnitTy = .ok () :=
+  exBoolNeqUnit_check_ok
+
+example : isSmallTerm exCastReflTerm = true ∧ isSmallTy exCastReflTy = true :=
+  exCastRefl_in_fragment
+
+example : Check.check 64 Env.empty [] exCastReflTerm exCastReflTy = .ok () :=
+  exCastRefl_check_ok
+
+example : isSmallTerm .ttS = true ∧
+    isSmallTerm (.exfalso .emptyS .ttS) = true ∧
+    isSmallTerm (.app (.lam "x" .unitS .emptyS) .ttS) = true :=
+  exEmptyS_candidates_in_fragment
+
+-- ==================== 7. Axiom Footprint Audit ====================
 
 #print axioms Level.leq_iff_eval
 #print axioms Level.eqv_iff_eval
@@ -188,5 +253,19 @@ example : ∀ t : Term, ¬ HasTypeSmall [] t (.obsEq .type0 natTy natZero (natSu
 #print axioms natTy_hasTypeSmall
 #print axioms natZero_hasTypeSmall
 #print axioms ott_real_term_nat_zero_neq_one
+#print axioms executable_check_small_sound
+#print axioms executable_ott_consistency
+#print axioms executable_ott_empty_uninhabited
+#print axioms executable_ott_bool_disj
+#print axioms executable_ott_ty_disj
+#print axioms executable_ott_sprop_bool_disj
+#print axioms executable_ott_pi_sigma_disj
+#print axioms exPolyId_in_fragment
+#print axioms exPolyId_check_ok
+#print axioms exBoolNeqUnit_in_fragment
+#print axioms exBoolNeqUnit_check_ok
+#print axioms exCastRefl_in_fragment
+#print axioms exCastRefl_check_ok
+#print axioms exEmptyS_candidates_in_fragment
 
 end Aletheia.Audit

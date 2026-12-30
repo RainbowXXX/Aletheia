@@ -8,3 +8,4 @@ import Aletheia.Proofs.Confluence
 import Aletheia.Proofs.CheckerSoundness
 import Aletheia.Proofs.MetaTheory
 import Aletheia.Proofs.OTTConsistency
+import Aletheia.Proofs.ExecutableConsistency
